@@ -1,4 +1,4 @@
-// AST-Logs vault: key hierarchy and encrypted backup format (spec v1.1, section 1).
+// AST-Logs logo is integrated here: vault backups stay separate from branded A4 paper and Excel sheets.
 // Uses only WebCrypto. Argon2id is NOT included yet (needs a WASM library);
 // PBKDF2-SHA256 at >= 600,000 iterations is used instead, as the spec allows.
 

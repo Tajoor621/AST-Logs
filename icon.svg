@@ -1,1 +1,9 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512"><rect width="512" height="512" rx="112" fill="#173b86"/><path d="M88 330h336" stroke="#dbeafe" stroke-width="18" stroke-linecap="round"/><path d="M118 284l34-100h176l34 100" fill="none" stroke="#fff" stroke-width="25" stroke-linecap="round" stroke-linejoin="round"/><circle cx="165" cy="328" r="39" fill="#2457d6" stroke="#fff" stroke-width="18"/><circle cx="347" cy="328" r="39" fill="#2457d6" stroke="#fff" stroke-width="18"/><path d="M182 205h148l28 75H154z" fill="#b9d8ff"/><text x="256" y="440" text-anchor="middle" font-family="Arial,sans-serif" font-weight="700" font-size="42" fill="#fff">AST-LOGS</text></svg>
+<!-- AST-Logs logo is integrated here: scalable navy fleet mark beside logo.png. -->
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512">
+  <rect width="512" height="512" rx="112" fill="#173b86"/>
+  <path d="M78 338h356" stroke="#d4b06a" stroke-width="16" stroke-linecap="round"/>
+  <path d="M118 318c18-62 48-96 86-96h108c52 0 78 34 96 96" fill="none" stroke="#fff" stroke-width="22" stroke-linejoin="round" stroke-linecap="round"/>
+  <path d="M168 222h168l28 86H140z" fill="#e8eef8"/>
+  <circle cx="176" cy="336" r="34" fill="#173b86" stroke="#fff" stroke-width="16"/>
+  <circle cx="348" cy="336" r="34" fill="#173b86" stroke="#fff" stroke-width="16"/>
+</svg>

@@ -1,4 +1,5 @@
 <!doctype html>
+<!-- AST-Logs logo (logo.jpg, lockup.jpg, icon.svg) is integrated in the shell and in every A4 paper and Excel export. -->
 <html lang="en">
 <head>
 <meta charset="utf-8">
@@ -6,7 +7,9 @@
 <meta name="theme-color" content="#1d4ed8">
 <title>AST-Logs | Fleet & Accounts</title>
 <link rel="manifest" href="./manifest.webmanifest">
+<link rel="icon" href="./logo.png" type="image/png">
 <link rel="icon" href="./icon.svg" type="image/svg+xml">
+<link rel="apple-touch-icon" href="./apple-touch-icon.png">
 <meta name="description" content="Offline-first encrypted fleet operations and accounting ledger.">
 <style>
 :root{--bg:#f3f5f8;--fg:#18202b;--mut:#64748b;--card:#fff;--bd:#dbe2ea;--acc:#2457d6;--bad:#b91c1c;--ok:#15803d;--shadow:0 8px 24px rgba(15,23,42,.04)}
@@ -14,7 +17,9 @@
 *{box-sizing:border-box}
 body{margin:0;font:15px/1.45 system-ui,-apple-system,Segoe UI,Roboto,sans-serif;background:var(--bg);color:var(--fg)}
 header{display:flex;flex-wrap:wrap;align-items:center;gap:10px;padding:12px 18px;background:var(--card);border-bottom:1px solid var(--bd);position:sticky;top:0;z-index:5;box-shadow:var(--shadow)}
-.brand{font-weight:700;margin-right:auto}
+.brand{display:flex;align-items:center;gap:10px;font-weight:700;margin-right:auto}
+.brand img{width:36px;height:36px;border-radius:9px;display:block}
+.lockup{width:min(100%,440px);height:auto;display:block;margin:0 auto 14px}
 nav{display:flex;flex-wrap:wrap;gap:4px}
 main{max-width:1180px;margin:0 auto;padding:20px}
 .card{background:var(--card);border:1px solid var(--bd);border-radius:14px;padding:18px;margin-bottom:16px;box-shadow:var(--shadow)}
@@ -42,10 +47,12 @@ th,td{text-align:left;padding:7px 6px;border-bottom:1px solid var(--bd)}
 .hero{padding:22px;border-radius:16px;background:linear-gradient(125deg,#173b86,#285ed9);color:white;margin-bottom:16px}.hero .muted{color:#dbeafe}.toolbar{display:flex;flex-wrap:wrap;gap:8px;align-items:center}.pill{display:inline-block;padding:3px 8px;border-radius:999px;background:rgba(37,99,235,.1);color:var(--acc);font-size:12px}.small{font-size:12px}.table-scroll{overflow:auto}button.d{color:var(--bad)}@media(max-width:600px){main{padding:12px}.card{padding:14px}header{padding:10px}}</style>
 </head>
 <body>
-<header id="hdr" hidden><span class="brand">AST-Logs</span><nav id="nav"></nav><button id="lockBtn">Lock</button></header>
+<header id="hdr" hidden><span class="brand"><img src="./logo.jpg" alt="AST-Logs logo" width="36" height="36">AST-Logs</span><nav id="nav"></nav><button id="lockBtn">Lock</button></header>
 <main id="app"></main>
 <script type="module">
 import { taxiCommissionMinor, createTaxiRevenueEntry, validateTaxiAssignment } from './taxi.mjs';
+import { a4Document, excelWorkbook } from './src/export/documents.mjs';
+// AST-Logs logo is integrated in this module: header, letterhead, A4 paper, and Excel sheets.
 // ===== Helpers =====
 const $ = (s) => document.querySelector(s);
 const enc = new TextEncoder(), dec = new TextDecoder();
@@ -196,7 +203,165 @@ const save = async () => kvSet('data', await sealJSON(S));
 
 // ===== App state =====
 let record = null, dek = null, S = null, pending = null, view = 'dashboard', flash = null, newCodeText = null;
-let draftType = 'fare', ledgerFilter = 'all', repFrom = null, repTo = null, lastSt = null, idle = 0, hiddenAt = 0, taxiEdit = null, clientEdit = null;
+let draftType = 'fare', ledgerFilter = 'all', repFrom = null, repTo = null, repClient = null, lastSt = null, idle = 0, hiddenAt = 0, taxiEdit = null, clientEdit = null;
+let logoBytes = null, logoHref = '';
+const brandLockup = `<img class="lockup" src="./lockup.jpg" alt="AST-Logs logo">`;
+
+async function ensureLogo() {
+  if (logoHref || logoBytes) return;
+  try {
+    const res = await fetch('./logo.jpg');
+    if (!res.ok) throw new Error('logo');
+    const buf = new Uint8Array(await res.arrayBuffer());
+    logoBytes = buf;
+    let bin = '';
+    for (let i = 0; i < buf.length; i += 0x8000) bin += String.fromCharCode(...buf.subarray(i, i + 0x8000));
+    logoHref = `data:image/jpeg;base64,${btoa(bin)}`;
+  } catch {
+    logoBytes = null;
+    logoHref = '';
+  }
+}
+const fileSafe = (s) => String(s || 'ast-logs').replace(/[^\w.-]+/g, '-').replace(/^-+|-+$/g, '').slice(0, 80) || 'ast-logs';
+function reportPeriod() {
+  const t = localDate();
+  const from = repFrom || `${t.slice(0, 8)}01`;
+  const to = repTo || t;
+  if (from > to) throw new Error('"From" must be on or before "To"');
+  return { from, to };
+}
+function activeClient() {
+  const act = S.clients.filter((c) => c.is_active);
+  const c = act.find((x) => x.id === (repClient || act[0]?.id));
+  if (!c) throw new Error('Choose a client');
+  return c;
+}
+function receiptList(client, from, to) {
+  return S.entries
+    .filter((e) => e.type === 'receipt' && !e.voided_at && e.client_id === client.id && e.business_date >= from && e.business_date <= to)
+    .sort((a, b) => a.business_date.localeCompare(b.business_date) || a.created_at.localeCompare(b.created_at));
+}
+const slipNo = (e) => `RCT-${e.business_date.split('-').join('')}-${e.id.slice(0, 4).toUpperCase()}`;
+function statementPaper() {
+  if (!lastSt) throw new Error('Generate a statement first');
+  const cur = S.meta.currency;
+  return a4Document({
+    heading: 'Client statement',
+    docNo: lastSt.number,
+    business: S.meta.business,
+    currency: cur,
+    logoHref,
+    meta: [['Client', lastSt.name], ['Period', `${lastSt.from} to ${lastSt.to}`], ['Business', S.meta.business], ['Currency', cur]],
+    columns: ['Date', 'Item', 'Note', 'Amount'],
+    rows: lastSt.lines.map((e) => [
+      e.business_date,
+      e.type === 'fare' ? 'Fare' : 'Payment',
+      e.type === 'receipt' ? (e.payment_method || e.description || '') : (e.description || ''),
+      (e.type === 'fare' ? e.amount_minor : -e.amount_minor) / 100,
+    ]),
+    totals: [
+      ['Opening balance', lastSt.opening / 100],
+      ['Fares', lastSt.fares / 100],
+      ['Payments', -(lastSt.paid / 100)],
+      ['Closing balance', lastSt.closing / 100],
+    ],
+    footer: 'This statement reflects direct fares only.',
+  });
+}
+function statementBook() {
+  if (!lastSt) throw new Error('Generate a statement first');
+  const cur = S.meta.currency;
+  return excelWorkbook([{
+    name: 'Statement',
+    rows: [
+      [{ v: 'AST-Logs', header: true }, { v: S.meta.business, header: true }],
+      ['Document', 'Client statement'],
+      ['Number', lastSt.number],
+      ['Client', lastSt.name],
+      ['Period', `${lastSt.from} to ${lastSt.to}`],
+      ['Currency', cur],
+      [],
+      ['Date', 'Item', 'Note', 'Amount'],
+      ...lastSt.lines.map((e) => [
+        e.business_date,
+        e.type === 'fare' ? 'Fare' : 'Payment',
+        e.type === 'receipt' ? (e.payment_method || e.description || '') : (e.description || ''),
+        (e.type === 'fare' ? e.amount_minor : -e.amount_minor) / 100,
+      ]),
+      [],
+      ['Opening balance', lastSt.opening / 100],
+      ['Fares', lastSt.fares / 100],
+      ['Payments', -(lastSt.paid / 100)],
+      ['Closing balance', lastSt.closing / 100],
+      [],
+      ['This statement reflects direct fares only.'],
+    ],
+  }], logoBytes);
+}
+function receiptsPaper() {
+  const c = activeClient();
+  const { from, to } = reportPeriod();
+  const list = receiptList(c, from, to);
+  if (!list.length) throw new Error('No receipts in this period');
+  return a4Document({
+    business: S.meta.business,
+    currency: S.meta.currency,
+    logoHref,
+    footer: `${S.meta.business} · ${from} to ${to}`,
+    slips: list.map((e) => ({
+      number: slipNo(e),
+      date: e.business_date,
+      client: c.name,
+      method: e.payment_method || '',
+      amount: e.amount_minor / 100,
+      note: e.description || '',
+    })),
+  });
+}
+function receiptsBook() {
+  const c = activeClient();
+  const { from, to } = reportPeriod();
+  const list = receiptList(c, from, to);
+  if (!list.length) throw new Error('No receipts in this period');
+  return excelWorkbook([{
+    name: 'Receipts',
+    rows: [
+      [{ v: 'AST-Logs', header: true }, { v: 'Receipts', header: true }],
+      ['Business', S.meta.business],
+      ['Client', c.name],
+      ['Period', `${from} to ${to}`],
+      ['Currency', S.meta.currency],
+      [],
+      ['Receipt', 'Date', 'Received from', 'Method', 'Note', 'Amount'],
+      ...list.map((e) => [slipNo(e), e.business_date, c.name, e.payment_method || '', e.description || '', e.amount_minor / 100]),
+    ],
+  }], logoBytes);
+}
+function saveBytes(name, type, data) {
+  const blob = data instanceof Uint8Array ? new Blob([data], { type }) : new Blob([data], { type });
+  const url = URL.createObjectURL(blob);
+  Object.assign(document.createElement('a'), { href: url, download: name }).click();
+  setTimeout(() => URL.revokeObjectURL(url), 4000);
+  return blob;
+}
+async function brandedFile(doc, fmt) {
+  await ensureLogo();
+  const htmlType = 'text/html;charset=utf-8';
+  const sheetType = 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet';
+  if (doc === 'statement' && fmt === 'a4') return { name: `${fileSafe(lastSt?.number || 'statement')}.html`, type: htmlType, data: statementPaper() };
+  if (doc === 'statement' && fmt === 'xlsx') return { name: `${fileSafe(lastSt?.number || 'statement')}.xlsx`, type: sheetType, data: statementBook() };
+  if (doc === 'receipts' && fmt === 'a4') {
+    const c = activeClient();
+    const { from } = reportPeriod();
+    return { name: `${fileSafe(`receipts-${c.name}-${from}`)}.html`, type: htmlType, data: receiptsPaper() };
+  }
+  if (doc === 'receipts' && fmt === 'xlsx') {
+    const c = activeClient();
+    const { from } = reportPeriod();
+    return { name: `${fileSafe(`receipts-${c.name}-${from}`)}.xlsx`, type: sheetType, data: receiptsBook() };
+  }
+  throw new Error('Unknown export');
+}
 
 const ok = (m) => { flash = { m, ok: true }; render(); };
 const fail = (m) => { flash = { m, ok: false }; render(); };
@@ -210,7 +375,7 @@ async function openApp() { S = await openJSON(await kvGet('data')); S.vehicles |
 
 // ===== Views =====
 function setupView() {
-  return `<div class="wrap card"><h2>Create your vault</h2>
+  return `<div class="wrap card">${brandLockup}<h2>Create your vault</h2>
   <p class="muted">Your data is encrypted on this device. The passphrase unlocks it. If you forget it, only the recovery code you save below can restore access.</p>
   <form data-form="setup">
   <label>Business name</label><input name="biz" required>
@@ -220,13 +385,13 @@ function setupView() {
   <button class="p">Create vault</button></form></div>`;
 }
 function recoveryView() {
-  return `<div class="wrap card"><h2>Save your recovery code</h2>
+  return `<div class="wrap card">${brandLockup}<h2>Save your recovery code</h2>
   <p>This code is shown once. Write it down and keep it apart from this device. It is the only way back in if you forget your passphrase.</p>
   <p class="big" style="word-break:break-all;letter-spacing:.06em">${esc(pending.code)}</p>
   <form data-form="ack"><label><input type="checkbox" required style="width:auto"> I have stored this code safely</label><button class="p">Continue</button></form></div>`;
 }
 function lockView() {
-  return `<div class="wrap card"><h2>Unlock</h2>
+  return `<div class="wrap card">${brandLockup}<h2>Unlock</h2>
   <form data-form="unlock"><label>Passphrase</label><input name="pass" type="password" autocomplete="current-password" required><button class="p">Unlock</button></form>
   <details style="margin-top:14px"><summary class="muted">Forgot passphrase? Use recovery code</summary>
   <form data-form="recover"><label>Recovery code</label><input name="code" required><button>Unlock with recovery code</button></form></details></div>`;
@@ -324,19 +489,29 @@ function reportsView() {
   const t = localDate(), from = repFrom || t.slice(0, 8) + '01', to = repTo || t, cur = S.meta.currency;
   const act = S.clients.filter((c) => c.is_active);
   const p = pl(S.entries, from, to);
+  const exportBar = (doc) => `<div class="toolbar">
+  <button class="p" data-act="paper" data-doc="${doc}">A4 paper</button>
+  <button data-act="sheet" data-doc="${doc}">Excel sheet</button>
+  <button data-act="share" data-doc="${doc}" data-fmt="a4">Share A4</button>
+  <button data-act="share" data-doc="${doc}" data-fmt="xlsx">Share Excel</button></div>`;
   const stHTML = lastSt ? `<h3>${esc(lastSt.number)} · ${esc(lastSt.name)} (${lastSt.from} to ${lastSt.to})</h3>
   ${tbl([{ h: 'Date' }, { h: 'Item' }, { h: 'Amount', n: 1 }], lastSt.lines.map((e) => [e.business_date, e.type === 'fare' ? 'Fare' : `Payment${e.payment_method ? ` (${esc(e.payment_method)})` : ''}`, money(e.type === 'fare' ? e.amount_minor : -e.amount_minor, cur)]))}
   <p>Opening ${money(lastSt.opening, cur)} · Fares ${money(lastSt.fares, cur)} · Payments ${money(lastSt.paid, cur)} · <b>Closing ${money(lastSt.closing, cur)}</b></p>
-  <p class="muted">This statement reflects direct fares only.</p>
-  <button data-act="csv">Export CSV</button>` : '';
+  <p class="muted">This statement reflects direct fares only. Export is a clean A4 page or an Excel sheet, with the AST-Logs logo on the file.</p>
+  ${exportBar('statement')}` : '';
+  const chosen = act.find((c) => c.id === (repClient || act[0]?.id));
+  const receiptCount = chosen ? S.entries.filter((e) => e.type === 'receipt' && !e.voided_at && e.client_id === chosen.id && e.business_date >= from && e.business_date <= to).length : 0;
   const plRows = [['Fares (income)', money(p.income, cur)], ...Object.entries(p.byCat).map(([k, v]) => [`Expense: ${esc(k)}`, money(v, cur)]), ['Driver commission', money(p.commission, cur)], ['<b>Net profit</b>', `<b>${money(p.net, cur)}</b>`]];
   const agRows = act.map((c) => { const a = aging(c, S.entries, to); return [esc(c.name), ...a.map((v) => money(v, cur)), money(a.reduce((s, v) => s + v, 0), cur)]; });
   return `<div class="card"><h2>Period</h2><div class="row">
   <div><label>From</label><input type="date" id="pf" data-act="period" value="${from}"></div>
   <div><label>To</label><input type="date" id="pt" data-act="period" value="${to}"></div></div></div>
   <div class="card"><h2>Client statement</h2>
-  <label>Client</label><select id="stc">${act.map((c) => `<option value="${c.id}">${esc(c.name)}</option>`).join('')}</select>
+  <label>Client</label><select id="stc" data-act="clientpick">${act.map((c) => `<option value="${c.id}" ${c.id === chosen?.id ? 'selected' : ''}>${esc(c.name)}</option>`).join('')}</select>
   <button class="p" data-act="statement">Generate statement</button>${stHTML}</div>
+  <div class="card"><h2>Receipts</h2>
+  <p class="muted">${chosen ? `${receiptCount} receipt${receiptCount === 1 ? '' : 's'} for ${esc(chosen.name)} from ${from} to ${to}.` : 'Add a client to issue receipts.'} Each file is either clean A4 paper or an Excel sheet, and carries the AST-Logs logo.</p>
+  ${chosen ? exportBar('receipts') : ''}</div>
   <div class="card"><h2>Profit and loss</h2>${tbl([{ h: 'Item' }, { h: 'Amount', n: 1 }], plRows)}</div>
   <div class="card"><h2>Receivables aging (as of ${to})</h2>${act.length ? tbl([{ h: 'Client' }, ...BUCKETS.map((h) => ({ h, n: 1 })), { h: 'Total', n: 1 }], agRows) : '<p class="muted">No active clients.</p>'}</div>`;
 }
@@ -390,18 +565,32 @@ const acts = {
     lastSt = { ...statement(c, S.entries, from, to, number), name: c.name };
     ok(`Statement ${number} generated`);
   },
-  csv: () => {
-    if (!lastSt) throw new Error('Generate a statement first');
-    const f = (m) => (m / 100).toFixed(2);
-    const rows = [['Statement', lastSt.number], ['Client', lastSt.name], ['Period', `${lastSt.from} to ${lastSt.to}`], [],
-      ['Date', 'Item', 'Amount'],
-      ...lastSt.lines.map((e) => [e.business_date, e.type === 'fare' ? 'Fare' : 'Payment', f(e.type === 'fare' ? e.amount_minor : -e.amount_minor)]),
-      [], ['Opening', f(lastSt.opening)], ['Fares', f(lastSt.fares)], ['Payments', f(-lastSt.paid)], ['Closing', f(lastSt.closing)],
-      [], ['This statement reflects direct fares only.']];
-    const csv = rows.map((r) => r.map((v) => `"${String(v).replace(/"/g, '""')}"`).join(',')).join('\r\n');
-    const url = URL.createObjectURL(new Blob(['\ufeff' + csv], { type: 'text/csv' }));
-    Object.assign(document.createElement('a'), { href: url, download: `${lastSt.number}.csv` }).click();
-    setTimeout(() => URL.revokeObjectURL(url), 2000);
+  paper: async (b) => {
+    const file = await brandedFile(b.dataset.doc, 'a4');
+    saveBytes(file.name, file.type, file.data);
+    ok(b.dataset.doc === 'receipts' ? 'Clean A4 receipts saved. Open the file and use Print.' : 'Clean A4 statement saved. Open the file and use Print.');
+  },
+  sheet: async (b) => {
+    const file = await brandedFile(b.dataset.doc, 'xlsx');
+    saveBytes(file.name, file.type, file.data);
+    ok(b.dataset.doc === 'receipts' ? 'Excel receipts saved.' : 'Excel statement saved.');
+  },
+  share: async (b) => {
+    const fmt = b.dataset.fmt === 'xlsx' ? 'xlsx' : 'a4';
+    const file = await brandedFile(b.dataset.doc, fmt);
+    const blob = file.data instanceof Uint8Array ? new Blob([file.data], { type: file.type }) : new Blob([file.data], { type: file.type });
+    const shared = new File([blob], file.name, { type: file.type });
+    if (navigator.share && (!navigator.canShare || navigator.canShare({ files: [shared] }))) {
+      try {
+        await navigator.share({ files: [shared], title: file.name, text: `${S.meta.business} · AST-Logs` });
+        ok(fmt === 'xlsx' ? 'Excel file shared.' : 'A4 paper shared.');
+        return;
+      } catch (err) {
+        if (err && err.name === 'AbortError') return;
+      }
+    }
+    saveBytes(file.name, file.type, file.data);
+    ok('This browser cannot share files directly. The file was downloaded instead.');
   },
   'client-edit': (b) => { clientEdit=b.dataset.id; view='clients'; render(); },
   'client-edit-cancel': () => { clientEdit=null; render(); },
@@ -542,6 +731,7 @@ document.addEventListener('visibilitychange', () => {
 
 // ===== Boot =====
 record = (await kvGet('vault')) || null;
+ensureLogo();
 render();
 if ('serviceWorker' in navigator && location.protocol.startsWith('http')) navigator.serviceWorker.register('./sw.js').catch(() => {});
 </script>

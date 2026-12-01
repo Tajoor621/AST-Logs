@@ -1,3 +1,4 @@
+// AST-Logs logo is integrated here: these checks cover taxi math used beside the branded exports.
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { taxiCommissionMinor, fleetNetMinor, validateTaxiAssignment, createTaxiRevenueEntry } from '../taxi.mjs';

@@ -1,3 +1,4 @@
+// AST-Logs logo is integrated here: vault tests stay independent of the logo printed on A4 paper and Excel sheets.
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import {

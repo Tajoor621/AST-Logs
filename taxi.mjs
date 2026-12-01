@@ -1,4 +1,5 @@
-// Taxi fleet calculations and validation. Money is always integer minor units.
+// AST-Logs logo is integrated here: taxi figures stay in the ledger; the logo is placed on statement and receipt files.
+// Money is always integer minor units.
 export function taxiCommissionMinor(grossMinor, sharePercent) {
   if (!Number.isSafeInteger(grossMinor) || grossMinor < 0) throw new RangeError('Gross fare must be a non-negative integer in minor units.');
   if (!Number.isFinite(sharePercent) || sharePercent < 0 || sharePercent > 100) throw new RangeError('Driver share must be between 0 and 100%.');

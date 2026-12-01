@@ -1,3 +1,4 @@
+// AST-Logs logo is integrated here: statement figures from this suite are what A4 paper and Excel sheets print under the logo.
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import {

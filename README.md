@@ -7,7 +7,7 @@ AST-Logs is a zero-cost, client-side accounting and taxi fleet workbook designed
 - **Encrypted local vault:** passphrase-based key derivation, one-time recovery code, recovery rotation, inactivity lock.
 - **Accounting basics:** client list, opening balances, fare entries, receipts, categorized expenses, optional driver commission, voiding with audit trail.
 - **Ledger:** recent transaction list and filters; voided entries remain visible but are excluded from financial totals.
-- **Reports:** period-based P&L, receivables aging, client statements and CSV statement export.
+- **Reports:** period-based P&L, receivables aging, client statements and receipt files. Each statement or receipt export is either clean A4 paper or an Excel sheet, and the AST-Logs logo is integrated on the file. The same choice is available when sharing.
 - **Taxi Fleet module:** vehicle registry, driver registry, driver-to-vehicle assignment, daily or individual taxi revenue, trip count and distance notes, driver-share calculation, fleet-share calculation, taxi revenue history and CSV export.
 - **Backups:** encrypted `.astlogs` export and passphrase-protected restore; restore creates a local pre-restore snapshot first.
 - **Offline install:** web app manifest, icon, and service-worker cache for the static app shell.
