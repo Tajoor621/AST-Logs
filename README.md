@@ -1,56 +1,46 @@
-# AST-Logs core package
+# AST-Logs — Private Fleet & Accounts
 
-Implements the verifiable core of `AST-Logs_Spec_v1.1.md`: the accounting domain logic and the
-vault/backup cryptography. Written as plain ES modules (`.mjs`) with no dependencies.
+AST-Logs is a zero-cost, client-side accounting and taxi fleet workbook designed for static hosting (including GitHub Pages). Data is stored in the browser's IndexedDB and encrypted before it is written. There is no account system, cloud database, analytics, or paid API.
 
-## Layout
+## Features
 
+- **Encrypted local vault:** passphrase-based key derivation, one-time recovery code, recovery rotation, inactivity lock.
+- **Accounting basics:** client list, opening balances, fare entries, receipts, categorized expenses, optional driver commission, voiding with audit trail.
+- **Ledger:** recent transaction list and filters; voided entries remain visible but are excluded from financial totals.
+- **Reports:** period-based P&L, receivables aging, client statements and CSV statement export.
+- **Taxi Fleet module:** vehicle registry, driver registry, driver-to-vehicle assignment, daily or individual taxi revenue, trip count and distance notes, driver-share calculation, fleet-share calculation, taxi revenue history and CSV export.
+- **Backups:** encrypted `.astlogs` export and passphrase-protected restore; restore creates a local pre-restore snapshot first.
+- **Offline install:** web app manifest, icon, and service-worker cache for the static app shell.
+- **Responsive UI:** works on mobile and desktop, with system light/dark appearance.
+
+## Taxi commission example
+
+For AED 360.00 gross taxi revenue and a 60% driver share, AST-Logs records AED 216.00 driver commission and AED 144.00 fleet share. Driver commission is posted as an expense in the P&L. Taxi fare records are marked separately from client fares, so they do not change a client receivable balance.
+
+## Hosting
+
+Static site: publish the repository root through GitHub Pages. The app uses relative paths and requires HTTPS for WebCrypto on browsers (GitHub Pages supplies HTTPS). No build process or external dependency is required.
+
+## Local test commands
+
+Requires Node.js 20+ (Node 22 recommended):
+
+```bash
+npm test
+npm run check
 ```
-src/domain/ledger.mjs     integer-money accounting: balances, statements, P&L,
-                          commissions, voiding, receivables aging
-src/security/vault.mjs    key hierarchy (passphrase + recovery code), recovery rotation,
-                          authenticated .astlogs backup encrypt/decrypt
-test/ledger.test.mjs      10 tests
-test/vault.test.mjs       10 tests
-```
 
-## Run the tests
+The test suite covers ledger calculations, vault encryption/recovery/backup integrity, and taxi commission, assignment and revenue-entry validation.
 
-Requires Node 20 or newer (uses global `crypto.subtle`).
+## Data and security notes
 
-```
-node --test test/ledger.test.mjs test/vault.test.mjs
-```
+- The vault protects stored app data using WebCrypto AES-GCM. Keep the recovery code separate and secure; it is shown once on vault creation and when rotated.
+- Encrypted backups still require their original backup passphrase to restore.
+- Browser storage can be cleared by the user, browser policies, device cleanup, or low-storage conditions. Make regular encrypted backups.
+- This build uses PBKDF2-SHA256 at 600,000 iterations, as the supported fallback; it does not yet implement Argon2id or SQLCipher/SQLite persistence.
+- No cloud sync or multi-user/role permissions are provided. Do not treat the app as audited or certified financial/security software. Verify totals and keep independent backups before using it for real business records.
+- This app is not a substitute for jurisdiction-specific tax/accounting advice.
 
-Current result: 20 pass, 0 fail.
+## Scope intentionally kept simple
 
-## Decisions made in this build
-
-- **Argon2id is not used.** The spec allows PBKDF2-SHA256 at 600,000+ iterations. Argon2id needs
-  a WASM library, which is added in the React/Vite build. The KDF is recorded in the record and
-  backup header, so switching later needs a format version bump, not a rewrite.
-- **Aging:** receipts are applied oldest-first. The opening balance is treated as oldest and
-  reported in the 90+ bucket, since it has no date. Confirm this with the owner.
-- **Commission** is a share in basis points (1% = 100) rounded to the minor unit.
-- **Backup format** is `ASTL` magic, version 1, PBKDF2 parameters, salt, IV, then AES-GCM with the
-  header as additional authenticated data. Backups below 600,000 iterations are refused.
-
-## Not included (remaining work)
-
-| Area | Status |
-|---|---|
-| Phase 0 spike: SQLCipher/SQLite3MC WASM in a Worker on OPFS, Capacitor WebView test | Not done. Requires a device and the WASM build. This is the go/no-go gate. |
-| SQL persistence layer and migrations | Not done. The domain functions operate on arrays of entry objects. |
-| Argon2id KDF | Not done (see decisions above). |
-| React + TypeScript + Vite UI, Tailwind, PWA manifest and service worker | Not done. |
-| Client, fare, receipt, expense, commission entry screens; ledger day book | Not done. |
-| Statement PDF and CSV export (pdf-lib) | Not done. |
-| Restore flow with overwrite confirmation and pre-restore local backup | Not done. |
-| Optional HTTPS cloud upload | Not done. |
-| Inactivity lock and lifecycle wiring | Logic spec only; not implemented in UI. |
-| Capacitor Android and Electron/Windows builds | Not done. |
-| External security review | Required before real client data. |
-
-## Next step
-
-Phase 0 must pass on the target devices before the persistence layer and UI are built on top of it.
+No reservation engine, dispatch GPS, payment gateway, payroll, bank reconciliation, cloud collaboration, or rental-car contracts. The Taxi Fleet area focuses on fleet records, assignments, revenue and driver-share accounting.
