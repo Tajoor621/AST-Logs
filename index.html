@@ -567,8 +567,15 @@ const acts = {
   },
   paper: async (b) => {
     const file = await brandedFile(b.dataset.doc, 'a4');
-    saveBytes(file.name, file.type, file.data);
-    ok(b.dataset.doc === 'receipts' ? 'Clean A4 receipts saved. Open the file and use Print.' : 'Clean A4 statement saved. Open the file and use Print.');
+    const page = window.open('', '_blank');
+    if (page) {
+      page.document.open();
+      page.document.write(file.data);
+      page.document.close();
+    } else saveBytes(file.name, file.type, file.data);
+    ok(page
+      ? (b.dataset.doc === 'receipts' ? 'Clean A4 receipts are open. Use Print A4 on that page.' : 'Clean A4 statement is open. Use Print A4 on that page.')
+      : 'Clean A4 paper was downloaded. Open it and use Print A4.');
   },
   sheet: async (b) => {
     const file = await brandedFile(b.dataset.doc, 'xlsx');
@@ -692,6 +699,7 @@ document.addEventListener('change', async (e) => {
   try {
     if (a === 'filter') { ledgerFilter = t.value; render(); }
     if (a === 'period') { repFrom = $('#pf').value; repTo = $('#pt').value; lastSt = null; render(); }
+    if (a === 'clientpick') { repClient = t.value; lastSt = null; render(); }
     if (a === 'lockmin') { S.lockMinutes = Number(t.value); await save(); ok('Auto-lock updated'); }
   } catch (err) { fail(err.message); }
 });

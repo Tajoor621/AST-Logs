@@ -1,5 +1,5 @@
 // AST-Logs logo is integrated here: the offline shell caches logo.png, logo.jpg, and the lockup.
-const CACHE = 'ast-logs-static-v3';
+const CACHE = 'ast-logs-static-v4';
 const STATIC = ['./', './index.html', './taxi.mjs', './src/export/documents.mjs', './manifest.webmanifest', './icon.svg', './logo.jpg', './logo.png', './lockup.jpg', './apple-touch-icon.png'];
 self.addEventListener('install', event => {
   event.waitUntil(caches.open(CACHE).then(cache => cache.addAll(STATIC)).then(() => self.skipWaiting()));

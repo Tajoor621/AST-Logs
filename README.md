@@ -30,7 +30,7 @@ npm test
 npm run check
 ```
 
-The test suite covers ledger calculations, vault encryption/recovery/backup integrity, and taxi commission, assignment and revenue-entry validation.
+The test suite covers ledger calculations, vault encryption/recovery/backup integrity, taxi commission, and branded A4 paper plus Excel exports. The AST-Logs logo is integrated in the app shell and on every statement and receipt file.
 
 ## Data and security notes
 
