@@ -1,0 +1,492 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+<meta name="theme-color" content="#1d4ed8">
+<title>AST-Logs</title>
+<style>
+:root{--bg:#f6f7f9;--fg:#1a1d23;--mut:#6b7280;--card:#fff;--bd:#e3e6eb;--acc:#1d4ed8;--bad:#b91c1c;--ok:#15803d}
+@media (prefers-color-scheme:dark){:root{--bg:#0f1115;--fg:#e8eaed;--mut:#9aa1ab;--card:#171a21;--bd:#2a2f3a;--acc:#60a5fa;--bad:#f87171;--ok:#4ade80}}
+*{box-sizing:border-box}
+body{margin:0;font:15px/1.45 system-ui,-apple-system,Segoe UI,Roboto,sans-serif;background:var(--bg);color:var(--fg)}
+header{display:flex;flex-wrap:wrap;align-items:center;gap:10px;padding:10px 16px;background:var(--card);border-bottom:1px solid var(--bd);position:sticky;top:0}
+.brand{font-weight:700;margin-right:auto}
+nav{display:flex;flex-wrap:wrap;gap:4px}
+main{max-width:940px;margin:0 auto;padding:16px}
+.card{background:var(--card);border:1px solid var(--bd);border-radius:10px;padding:16px;margin-bottom:16px}
+.wrap{max-width:440px;margin:40px auto}
+h2{margin:0 0 10px;font-size:18px}
+h3{margin:14px 0 8px;font-size:15px}
+label{display:block;font-size:13px;color:var(--mut);margin:10px 0 4px}
+input,select{width:100%;padding:9px 10px;border:1px solid var(--bd);border-radius:8px;background:var(--bg);color:var(--fg);font:inherit}
+.row{display:grid;grid-template-columns:repeat(auto-fit,minmax(170px,1fr));gap:10px}
+button{font:inherit;border-radius:8px;cursor:pointer;padding:8px 12px;border:1px solid var(--bd);background:none;color:var(--fg);margin-top:8px}
+button.p{background:var(--acc);border-color:var(--acc);color:#fff;font-weight:600}
+button.on{color:var(--acc);font-weight:600}
+button.d{color:var(--bad)}
+nav button{border:0;color:var(--mut);margin:0;padding:6px 8px}
+nav button.on{color:var(--acc)}
+table{width:100%;border-collapse:collapse;font-size:14px}
+th,td{text-align:left;padding:7px 6px;border-bottom:1px solid var(--bd)}
+.n{text-align:right;font-variant-numeric:tabular-nums}
+.muted{color:var(--mut);font-size:13px}
+.ok{color:var(--ok)}
+.err{color:var(--bad)}
+.stats{display:grid;grid-template-columns:repeat(auto-fit,minmax(180px,1fr));gap:12px}
+.big{font-size:22px;font-weight:700}
+.voided td{text-decoration:line-through;color:var(--mut)}
+</style>
+</head>
+<body>
+<header id="hdr" hidden><span class="brand">AST-Logs</span><nav id="nav"></nav><button id="lockBtn">Lock</button></header>
+<main id="app"></main>
+<script type="module">
+// ===== Helpers =====
+const $ = (s) => document.querySelector(s);
+const enc = new TextEncoder(), dec = new TextDecoder();
+const esc = (s) => String(s ?? '').replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
+const money = (m, cur) => `${(m / 100).toFixed(2)} ${esc(cur)}`;
+const toMinor = (s) => {
+  const m = String(s).trim().match(/^(\d+)(?:\.(\d{1,2}))?$/);
+  if (!m) throw new Error('Enter an amount such as 12.50');
+  return Number(m[1]) * 100 + Number((m[2] || '').padEnd(2, '0'));
+};
+const localDate = (d = new Date()) => new Date(d.getTime() - d.getTimezoneOffset() * 6e4).toISOString().slice(0, 10);
+const sumOf = (l) => l.reduce((t, e) => t + e.amount_minor, 0);
+const tbl = (cols, rows) => `<table><thead><tr>${cols.map((c) => `<th class="${c.n ? 'n' : ''}">${c.h}</th>`).join('')}</tr></thead><tbody>${rows.map((r) => `<tr>${r.map((v, i) => `<td class="${cols[i].n ? 'n' : ''}">${v}</td>`).join('')}</tr>`).join('')}</tbody></table>`;
+const TABS = [['dashboard', 'Dashboard'], ['clients', 'Clients'], ['ledger', 'Ledger'], ['reports', 'Reports'], ['settings', 'Settings']];
+const CATS = ['fuel', 'maintenance', 'insurance', 'toll', 'parking', 'wash', 'other'];
+const BUCKETS = ['Current', '1-30', '31-60', '61-90', '90+'];
+
+// ===== Accounting (mirrors src/domain/ledger.mjs) =====
+function bal(c, E, ok) {
+  let b = c.opening_balance_minor;
+  for (const e of E) {
+    if (e.client_id !== c.id || e.voided_at || !ok(e)) continue;
+    if (e.type === 'fare') b += e.amount_minor;
+    else if (e.type === 'receipt') b -= e.amount_minor;
+  }
+  return b;
+}
+function statement(c, E, from, to, number) {
+  const opening = bal(c, E, (e) => e.business_date < from);
+  const lines = E.filter((e) => !e.voided_at && e.client_id === c.id && (e.type === 'fare' || e.type === 'receipt') && e.business_date >= from && e.business_date <= to)
+    .sort((a, b) => a.business_date.localeCompare(b.business_date) || a.created_at.localeCompare(b.created_at));
+  const fares = sumOf(lines.filter((e) => e.type === 'fare'));
+  const paid = sumOf(lines.filter((e) => e.type === 'receipt'));
+  return { number, from, to, opening, fares, paid, closing: opening + fares - paid, lines };
+}
+function pl(E, from, to) {
+  const r = E.filter((e) => !e.voided_at && e.business_date >= from && e.business_date <= to);
+  const income = sumOf(r.filter((e) => e.type === 'fare'));
+  const exp = r.filter((e) => e.type === 'expense');
+  const commission = sumOf(r.filter((e) => e.type === 'commission'));
+  const byCat = {};
+  for (const e of exp) { const k = e.category || 'other'; byCat[k] = (byCat[k] || 0) + e.amount_minor; }
+  return { income, byCat, commission, net: income - sumOf(exp) - commission };
+}
+function aging(c, E, asOf) {
+  const mine = E.filter((e) => e.client_id === c.id && !e.voided_at && e.business_date <= asOf);
+  let credit = sumOf(mine.filter((e) => e.type === 'receipt'));
+  const owed = c.opening_balance_minor > 0 ? [{ d: null, r: c.opening_balance_minor }] : [];
+  for (const f of mine.filter((e) => e.type === 'fare').sort((a, b) => a.business_date.localeCompare(b.business_date) || a.created_at.localeCompare(b.created_at)))
+    owed.push({ d: f.business_date, r: f.amount_minor });
+  const out = [0, 0, 0, 0, 0];
+  for (const it of owed) {
+    const take = Math.min(credit, it.r);
+    credit -= take;
+    const rem = it.r - take;
+    if (!rem) continue;
+    const days = it.d === null ? 999 : (Date.parse(asOf) - Date.parse(it.d)) / 864e5;
+    out[days <= 0 ? 0 : days <= 30 ? 1 : days <= 60 ? 2 : days <= 90 ? 3 : 4] += rem;
+  }
+  return out;
+}
+function voidIn(E, id, at) {
+  return E.map((e) => (e.id === id || e.fare_id === id) && !e.voided_at ? { ...e, voided_at: at } : e);
+}
+
+// ===== Crypto (mirrors src/security/vault.mjs; PBKDF2-SHA256 600k) =====
+const ITER = 600000, HDR = 39;
+const subtle = crypto.subtle;
+const rnd = (n) => crypto.getRandomValues(new Uint8Array(n));
+async function kekPass(p, salt, it) {
+  const k = await subtle.importKey('raw', enc.encode(p), 'PBKDF2', false, ['deriveKey']);
+  return subtle.deriveKey({ name: 'PBKDF2', salt, iterations: it, hash: 'SHA-256' }, k, { name: 'AES-GCM', length: 256 }, false, ['encrypt', 'decrypt']);
+}
+async function kekRec(bytes, salt) {
+  const k = await subtle.importKey('raw', bytes, 'HKDF', false, ['deriveKey']);
+  return subtle.deriveKey({ name: 'HKDF', salt, info: enc.encode('ast-logs:recovery-kek'), hash: 'SHA-256' }, k, { name: 'AES-GCM', length: 256 }, false, ['encrypt', 'decrypt']);
+}
+const wrapK = async (kek, b) => { const iv = rnd(12); return { iv, ct: new Uint8Array(await subtle.encrypt({ name: 'AES-GCM', iv }, kek, b)) }; };
+const unwrapK = async (kek, { iv, ct }) => new Uint8Array(await subtle.decrypt({ name: 'AES-GCM', iv }, kek, ct));
+const newCode = () => [...rnd(16)].map((b) => b.toString(16).padStart(2, '0')).join('').match(/.{4}/g).join('-');
+function codeBytes(c) {
+  const hex = String(c).replace(/[^0-9a-f]/gi, '').toLowerCase();
+  if (hex.length !== 32) throw new Error('Invalid recovery code');
+  return Uint8Array.from(hex.match(/../g), (h) => parseInt(h, 16));
+}
+async function createVault(pass) {
+  if (pass.length < 10) throw new Error('Passphrase must be at least 10 characters');
+  const dek = rnd(32), code = newCode(), ps = rnd(16), rs = rnd(16);
+  return {
+    dek, code,
+    record: {
+      kdf: { iterations: ITER, salt: ps },
+      pass: await wrapK(await kekPass(pass, ps, ITER), dek),
+      recov: { salt: rs, ...(await wrapK(await kekRec(codeBytes(code), rs), dek)) },
+    },
+  };
+}
+const unlockPass = async (r, p) => { try { return await unwrapK(await kekPass(p, r.kdf.salt, r.kdf.iterations), r.pass); } catch { throw new Error('Wrong passphrase'); } };
+const unlockRec = async (r, c) => { try { return await unwrapK(await kekRec(codeBytes(c), r.recov.salt), r.recov); } catch { throw new Error('Wrong recovery code'); } };
+async function rotate(r, dek) {
+  const code = newCode(), rs = rnd(16);
+  return { code, record: { ...r, recov: { salt: rs, ...(await wrapK(await kekRec(codeBytes(code), rs), dek)) } } };
+}
+async function backupEncrypt(pass, plain) {
+  const salt = rnd(16), iv = rnd(12), h = new Uint8Array(HDR), dv = new DataView(h.buffer);
+  h.set(enc.encode('ASTL'), 0); dv.setUint16(4, 1); dv.setUint8(6, 2); dv.setUint32(7, ITER);
+  h.set(salt, 11); h.set(iv, 27);
+  const ct = new Uint8Array(await subtle.encrypt({ name: 'AES-GCM', iv, additionalData: h }, await kekPass(pass, salt, ITER), plain));
+  const out = new Uint8Array(HDR + ct.length); out.set(h); out.set(ct, HDR);
+  return out;
+}
+async function backupDecrypt(pass, b) {
+  if (b.length < HDR + 16 || dec.decode(b.subarray(0, 4)) !== 'ASTL') throw new Error('Not an AST-Logs backup');
+  const dv = new DataView(b.buffer, b.byteOffset, b.byteLength);
+  if (dv.getUint16(4) !== 1 || dv.getUint8(6) !== 2) throw new Error('Unsupported backup version');
+  const it = dv.getUint32(7);
+  if (it < ITER) throw new Error('Backup KDF parameters too weak');
+  try {
+    return new Uint8Array(await subtle.decrypt({ name: 'AES-GCM', iv: b.subarray(27, HDR), additionalData: b.subarray(0, HDR) }, await kekPass(pass, b.subarray(11, 27), it), b.subarray(HDR)));
+  } catch { throw new Error('Wrong passphrase or corrupted backup'); }
+}
+
+// ===== Storage: only ciphertext is persisted =====
+const idb = () => new Promise((res, rej) => {
+  const r = indexedDB.open('ast-logs', 1);
+  r.onupgradeneeded = () => r.result.createObjectStore('kv');
+  r.onsuccess = () => res(r.result);
+  r.onerror = () => rej(r.error);
+});
+async function kvGet(k) {
+  const db = await idb();
+  return new Promise((res, rej) => { const q = db.transaction('kv').objectStore('kv').get(k); q.onsuccess = () => res(q.result); q.onerror = () => rej(q.error); });
+}
+async function kvSet(k, v) {
+  const db = await idb();
+  return new Promise((res, rej) => { const t = db.transaction('kv', 'readwrite'); t.objectStore('kv').put(v, k); t.oncomplete = () => res(); t.onerror = () => rej(t.error); });
+}
+async function sealJSON(obj) {
+  const k = await subtle.importKey('raw', dek, 'AES-GCM', false, ['encrypt']);
+  const iv = rnd(12);
+  return { iv, ct: new Uint8Array(await subtle.encrypt({ name: 'AES-GCM', iv }, k, enc.encode(JSON.stringify(obj)))) };
+}
+async function openJSON(sealed) {
+  const k = await subtle.importKey('raw', dek, 'AES-GCM', false, ['decrypt']);
+  return JSON.parse(dec.decode(await subtle.decrypt({ name: 'AES-GCM', iv: sealed.iv }, k, sealed.ct)));
+}
+const save = async () => kvSet('data', await sealJSON(S));
+
+// ===== App state =====
+let record = null, dek = null, S = null, pending = null, view = 'dashboard', flash = null, newCodeText = null;
+let draftType = 'fare', ledgerFilter = 'all', repFrom = null, repTo = null, lastSt = null, idle = 0, hiddenAt = 0;
+
+const ok = (m) => { flash = { m, ok: true }; render(); };
+const fail = (m) => { flash = { m, ok: false }; render(); };
+function bump() { clearTimeout(idle); if (S) idle = setTimeout(lock, (S.lockMinutes || 10) * 6e4); }
+function lock() {
+  if (dek) dek.fill(0);
+  dek = null; S = null; pending = null; newCodeText = null; flash = null; view = 'dashboard';
+  clearTimeout(idle); render();
+}
+async function openApp() { S = await openJSON(await kvGet('data')); view = 'dashboard'; flash = null; bump(); render(); }
+
+// ===== Views =====
+function setupView() {
+  return `<div class="wrap card"><h2>Create your vault</h2>
+  <p class="muted">Your data is encrypted on this device. The passphrase unlocks it. If you forget it, only the recovery code you save below can restore access.</p>
+  <form data-form="setup">
+  <label>Business name</label><input name="biz" required>
+  <label>Currency code (3 letters)</label><input name="cur" value="USD" maxlength="3" pattern="[A-Za-z]{3}" required>
+  <label>Passphrase (at least 10 characters)</label><input name="pass" type="password" minlength="10" required autocomplete="new-password">
+  <label>Confirm passphrase</label><input name="pass2" type="password" minlength="10" required autocomplete="new-password">
+  <button class="p">Create vault</button></form></div>`;
+}
+function recoveryView() {
+  return `<div class="wrap card"><h2>Save your recovery code</h2>
+  <p>This code is shown once. Write it down and keep it apart from this device. It is the only way back in if you forget your passphrase.</p>
+  <p class="big" style="word-break:break-all;letter-spacing:.06em">${esc(pending.code)}</p>
+  <form data-form="ack"><label><input type="checkbox" required style="width:auto"> I have stored this code safely</label><button class="p">Continue</button></form></div>`;
+}
+function lockView() {
+  return `<div class="wrap card"><h2>Unlock</h2>
+  <form data-form="unlock"><label>Passphrase</label><input name="pass" type="password" autocomplete="current-password" required><button class="p">Unlock</button></form>
+  <details style="margin-top:14px"><summary class="muted">Forgot passphrase? Use recovery code</summary>
+  <form data-form="recover"><label>Recovery code</label><input name="code" required><button>Unlock with recovery code</button></form></details></div>`;
+}
+function dashboardView() {
+  const t = localDate(), cur = S.meta.currency, month = t.slice(0, 8) + '01';
+  const fares = (from, to) => sumOf(S.entries.filter((e) => e.type === 'fare' && !e.voided_at && e.business_date >= from && e.business_date <= to));
+  const owing = S.clients.filter((c) => c.is_active).map((c) => ({ c, b: bal(c, S.entries, (e) => e.business_date <= t) })).filter((x) => x.b > 0).sort((a, b) => b.b - a.b);
+  const outstanding = owing.reduce((s, x) => s + x.b, 0);
+  return `<div class="stats">
+  <div class="card"><div class="muted">Outstanding</div><div class="big">${money(outstanding, cur)}</div></div>
+  <div class="card"><div class="muted">Fares today</div><div class="big">${money(fares(t, t), cur)}</div></div>
+  <div class="card"><div class="muted">Fares this month</div><div class="big">${money(fares(month, t), cur)}</div></div></div>
+  <div class="card"><h2>Quick actions</h2>
+  <button class="p" data-act="new" data-type="fare">New fare</button>
+  <button data-act="new" data-type="receipt">Record payment</button>
+  <button data-act="new" data-type="expense">Add expense</button></div>
+  <div class="card"><h2>Clients owing</h2>${owing.length ? tbl([{ h: 'Client' }, { h: 'Balance', n: 1 }], owing.map((x) => [esc(x.c.name), money(x.b, cur)])) : '<p class="muted">Nobody owes money right now.</p>'}</div>`;
+}
+function entryView() {
+  const act = S.clients.filter((c) => c.is_active), t = draftType, cur = S.meta.currency;
+  const tabs = ['fare', 'receipt', 'expense'].map((x) => `<button class="${x === t ? 'p' : ''}" data-act="type" data-type="${x}">${x[0].toUpperCase() + x.slice(1)}</button>`).join(' ');
+  const needsClient = t !== 'expense';
+  if (needsClient && !act.length) return '<div class="card"><h2>Record</h2><p>Add an active client first.</p></div>';
+  const clientSel = `<div><label>Client</label><select name="client" required>${act.map((c) => `<option value="${c.id}">${esc(c.name)}</option>`).join('')}</select></div>`;
+  const catSel = `<div><label>Category</label><select name="category">${CATS.map((c) => `<option>${c}</option>`).join('')}</select></div>`;
+  return `<div class="card"><h2>Record</h2><div>${tabs}</div>
+  <form data-form="entry" data-type="${t}"><div class="row">
+  ${needsClient ? clientSel : catSel}
+  <div><label>Date</label><input type="date" name="date" value="${localDate()}" required></div>
+  <div><label>Amount (${esc(cur)})</label><input name="amount" inputmode="decimal" placeholder="0.00" required></div>
+  ${t === 'fare' ? '<div><label>Driver share % (optional)</label><input name="share" inputmode="decimal" placeholder="0"></div>' : ''}
+  ${t === 'receipt' ? '<div><label>Method</label><select name="method"><option>cash</option><option>card</option><option>bank</option></select></div>' : ''}
+  </div><label>Note</label><input name="desc"><button class="p">Save ${t}</button></form></div>`;
+}
+function clientsView() {
+  const cur = S.meta.currency, t = localDate();
+  const rows = S.clients.map((c) => [
+    esc(c.name) + (c.is_active ? '' : ' <span class="muted">(inactive)</span>'),
+    money(bal(c, S.entries, (e) => e.business_date <= t), cur),
+    money(c.default_fare_minor, cur),
+    `<button data-act="toggle" data-id="${c.id}">${c.is_active ? 'Deactivate' : 'Reactivate'}</button>`,
+  ]);
+  return `<div class="card"><h2>Add client</h2><form data-form="client"><div class="row">
+  <div><label>Name</label><input name="name" required></div>
+  <div><label>Phone</label><input name="phone"></div>
+  <div><label>Default fare</label><input name="fare" inputmode="decimal" placeholder="0.00"></div>
+  <div><label>Opening balance owed</label><input name="open" inputmode="decimal" placeholder="0.00"></div></div>
+  <button class="p">Add client</button></form></div>
+  <div class="card"><h2>Clients</h2>${S.clients.length ? tbl([{ h: 'Name' }, { h: 'Balance', n: 1 }, { h: 'Default fare', n: 1 }, { h: '' }], rows) : '<p class="muted">No clients yet.</p>'}</div>`;
+}
+function ledgerView() {
+  const cur = S.meta.currency, name = (id) => S.clients.find((c) => c.id === id)?.name || '';
+  const rows = S.entries.filter((e) => ledgerFilter === 'all' || e.type === ledgerFilter)
+    .sort((a, b) => b.business_date.localeCompare(a.business_date) || b.created_at.localeCompare(a.created_at)).slice(0, 300)
+    .map((e) => `<tr class="${e.voided_at ? 'voided' : ''}"><td>${e.business_date}</td><td>${e.type}</td><td>${esc(name(e.client_id) || e.category || '')}</td><td>${esc(e.description || '')}</td><td class="n">${money(e.amount_minor, cur)}</td><td>${e.voided_at ? '<span class="muted">voided</span>' : `<button class="d" data-act="void" data-id="${e.id}">Void</button>`}</td></tr>`).join('');
+  return `<div class="card"><h2>Ledger</h2>
+  <label>Show</label><select data-act="filter" style="max-width:220px">${['all', 'fare', 'receipt', 'expense', 'commission'].map((x) => `<option value="${x}" ${x === ledgerFilter ? 'selected' : ''}>${x}</option>`).join('')}</select>
+  <p class="muted">Most recent 300 entries. Voiding keeps the row for audit but removes it from all totals.</p>
+  <table><tbody>${rows || '<tr><td class="muted">No entries.</td></tr>'}</tbody></table></div>`;
+}
+function reportsView() {
+  const t = localDate(), from = repFrom || t.slice(0, 8) + '01', to = repTo || t, cur = S.meta.currency;
+  const act = S.clients.filter((c) => c.is_active);
+  const p = pl(S.entries, from, to);
+  const stHTML = lastSt ? `<h3>${esc(lastSt.number)} · ${esc(lastSt.name)} (${lastSt.from} to ${lastSt.to})</h3>
+  ${tbl([{ h: 'Date' }, { h: 'Item' }, { h: 'Amount', n: 1 }], lastSt.lines.map((e) => [e.business_date, e.type === 'fare' ? 'Fare' : `Payment${e.payment_method ? ` (${esc(e.payment_method)})` : ''}`, money(e.type === 'fare' ? e.amount_minor : -e.amount_minor, cur)]))}
+  <p>Opening ${money(lastSt.opening, cur)} · Fares ${money(lastSt.fares, cur)} · Payments ${money(lastSt.paid, cur)} · <b>Closing ${money(lastSt.closing, cur)}</b></p>
+  <p class="muted">This statement reflects direct fares only.</p>
+  <button data-act="csv">Export CSV</button>` : '';
+  const plRows = [['Fares (income)', money(p.income, cur)], ...Object.entries(p.byCat).map(([k, v]) => [`Expense: ${esc(k)}`, money(v, cur)]), ['Driver commission', money(p.commission, cur)], ['<b>Net profit</b>', `<b>${money(p.net, cur)}</b>`]];
+  const agRows = act.map((c) => { const a = aging(c, S.entries, to); return [esc(c.name), ...a.map((v) => money(v, cur)), money(a.reduce((s, v) => s + v, 0), cur)]; });
+  return `<div class="card"><h2>Period</h2><div class="row">
+  <div><label>From</label><input type="date" id="pf" data-act="period" value="${from}"></div>
+  <div><label>To</label><input type="date" id="pt" data-act="period" value="${to}"></div></div></div>
+  <div class="card"><h2>Client statement</h2>
+  <label>Client</label><select id="stc">${act.map((c) => `<option value="${c.id}">${esc(c.name)}</option>`).join('')}</select>
+  <button class="p" data-act="statement">Generate statement</button>${stHTML}</div>
+  <div class="card"><h2>Profit and loss</h2>${tbl([{ h: 'Item' }, { h: 'Amount', n: 1 }], plRows)}</div>
+  <div class="card"><h2>Receivables aging (as of ${to})</h2>${act.length ? tbl([{ h: 'Client' }, ...BUCKETS.map((h) => ({ h, n: 1 })), { h: 'Total', n: 1 }], agRows) : '<p class="muted">No active clients.</p>'}</div>`;
+}
+function settingsView() {
+  return `<div class="card"><h2>Business</h2><p>${esc(S.meta.business)} · currency ${esc(S.meta.currency)} (set at setup)</p>
+  <label>Auto-lock after inactivity</label><select data-act="lockmin" style="max-width:220px">${[5, 10, 15, 30].map((m) => `<option value="${m}" ${m === (S.lockMinutes || 10) ? 'selected' : ''}>${m} minutes</option>`).join('')}</select></div>
+  <div class="card"><h2>Encrypted backup</h2><p class="muted">Downloads an .astlogs file encrypted with your passphrase. Keep a copy somewhere other than this device.</p>
+  <form data-form="backup"><label>Passphrase</label><input name="pass" type="password" required><button class="p">Download backup</button></form></div>
+  <div class="card"><h2>Restore backup</h2><p class="muted">Replaces all current data. The current data is kept as a local pre-restore copy first.</p>
+  <form data-form="restore"><input type="file" name="file" accept=".astlogs" required style="margin-top:8px">
+  <label>Passphrase used when the backup was made</label><input name="pass" type="password" required>
+  <label><input type="checkbox" required style="width:auto"> I understand current data will be replaced</label><button class="p">Restore</button></form></div>
+  <div class="card"><h2>Recovery code</h2><form data-form="rotate"><label>Passphrase</label><input name="pass" type="password" required><button class="p">Generate new recovery code</button></form>
+  ${newCodeText ? `<p class="big" style="word-break:break-all">${esc(newCodeText)}</p><p class="muted">The previous code no longer works. Store this one now.</p>` : ''}</div>
+  <div class="card"><button class="d" data-act="lock">Lock now</button></div>`;
+}
+
+// ===== Rendering =====
+function render() {
+  const app = $('#app');
+  const fl = flash ? `<div class="card ${flash.ok ? 'ok' : 'err'}">${esc(flash.m)}</div>` : '';
+  $('#hdr').hidden = !S || !!pending;
+  if (pending) { app.innerHTML = fl + recoveryView(); return; }
+  if (!record) { app.innerHTML = fl + setupView(); return; }
+  if (!S) { app.innerHTML = fl + lockView(); return; }
+  const tab = view === 'entry' ? 'dashboard' : view;
+  $('#nav').innerHTML = TABS.map(([v, l]) => `<button data-act="nav" data-view="${v}" class="${v === tab ? 'on' : ''}">${l}</button>`).join('');
+  const V = { dashboard: dashboardView, entry: entryView, clients: clientsView, ledger: ledgerView, reports: reportsView, settings: settingsView };
+  app.innerHTML = fl + V[view]();
+}
+
+// ===== Actions =====
+const acts = {
+  nav: (b) => { view = b.dataset.view; flash = null; newCodeText = null; render(); },
+  new: (b) => { draftType = b.dataset.type; view = 'entry'; flash = null; render(); },
+  type: (b) => { draftType = b.dataset.type; render(); },
+  toggle: async (b) => { const c = S.clients.find((x) => x.id === b.dataset.id); c.is_active = !c.is_active; await save(); ok(c.is_active ? 'Client reactivated' : 'Client deactivated'); },
+  void: async (b) => {
+    if (!confirm('Void this entry? It stays in the ledger for audit but is removed from all totals.')) return;
+    S.entries = voidIn(S.entries, b.dataset.id, new Date().toISOString());
+    await save(); ok('Entry voided');
+  },
+  statement: async () => {
+    const c = S.clients.find((x) => x.id === $('#stc').value);
+    if (!c) throw new Error('Choose a client');
+    const from = repFrom || localDate().slice(0, 8) + '01', to = repTo || localDate();
+    if (from > to) throw new Error('"From" must be on or before "To"');
+    S.seq += 1;
+    const number = `AST-${to.slice(0, 4)}-${String(S.seq).padStart(6, '0')}`;
+    await save();
+    lastSt = { ...statement(c, S.entries, from, to, number), name: c.name };
+    ok(`Statement ${number} generated`);
+  },
+  csv: () => {
+    if (!lastSt) throw new Error('Generate a statement first');
+    const f = (m) => (m / 100).toFixed(2);
+    const rows = [['Statement', lastSt.number], ['Client', lastSt.name], ['Period', `${lastSt.from} to ${lastSt.to}`], [],
+      ['Date', 'Item', 'Amount'],
+      ...lastSt.lines.map((e) => [e.business_date, e.type === 'fare' ? 'Fare' : 'Payment', f(e.type === 'fare' ? e.amount_minor : -e.amount_minor)]),
+      [], ['Opening', f(lastSt.opening)], ['Fares', f(lastSt.fares)], ['Payments', f(-lastSt.paid)], ['Closing', f(lastSt.closing)],
+      [], ['This statement reflects direct fares only.']];
+    const csv = rows.map((r) => r.map((v) => `"${String(v).replace(/"/g, '""')}"`).join(',')).join('\r\n');
+    const url = URL.createObjectURL(new Blob(['\ufeff' + csv], { type: 'text/csv' }));
+    Object.assign(document.createElement('a'), { href: url, download: `${lastSt.number}.csv` }).click();
+    setTimeout(() => URL.revokeObjectURL(url), 2000);
+  },
+  lock: () => lock(),
+};
+
+// ===== Form handlers =====
+async function onSetup(d) {
+  if (d.get('pass') !== d.get('pass2')) throw new Error('Passphrases do not match');
+  const v = await createVault(d.get('pass'));
+  pending = {
+    ...v,
+    S: { clients: [], entries: [], seq: 0, lockMinutes: 10, meta: { business: d.get('biz').trim(), currency: String(d.get('cur')).toUpperCase() } },
+  };
+  render();
+}
+async function onAck() {
+  await kvSet('vault', pending.record);
+  record = pending.record; dek = pending.dek; S = pending.S; pending = null;
+  await save(); view = 'dashboard'; bump(); ok('Vault created. Your data is encrypted on this device.');
+}
+async function onEntry(f, d) {
+  const type = f.dataset.type, amount = toMinor(d.get('amount'));
+  if (amount <= 0) throw new Error('Amount must be more than zero');
+  const now = new Date().toISOString();
+  const e = { id: crypto.randomUUID(), type, business_date: d.get('date'), amount_minor: amount, description: (d.get('desc') || '').trim(), created_at: now, voided_at: null };
+  if (type === 'expense') e.category = d.get('category');
+  else {
+    e.client_id = d.get('client');
+    if (!S.clients.some((c) => c.id === e.client_id && c.is_active)) throw new Error('Choose an active client');
+  }
+  if (type === 'receipt') e.payment_method = d.get('method');
+  let note = '';
+  const bps = type === 'fare' && d.get('share') ? Math.round(Number(d.get('share')) * 100) : 0;
+  if (type === 'fare' && d.get('share') && !(bps >= 0 && bps <= 10000)) throw new Error('Driver share must be 0 to 100');
+  S.entries.push(e);
+  const cm = Math.round(amount * bps / 10000);
+  if (cm > 0) {
+    S.entries.push({ id: crypto.randomUUID(), type: 'commission', fare_id: e.id, business_date: e.business_date, amount_minor: cm, category: 'driver_commission', description: 'Driver share', created_at: now, voided_at: null });
+    note = ` (driver share ${money(cm, S.meta.currency)})`;
+  }
+  await save();
+  ok(`Saved ${type}: ${money(amount, S.meta.currency)}${note}`);
+}
+async function onClient(d) {
+  const name = String(d.get('name')).trim();
+  if (!name) throw new Error('Name is required');
+  S.clients.push({ id: crypto.randomUUID(), name, phone: String(d.get('phone') || '').trim(), default_fare_minor: toMinor(d.get('fare') || '0'), opening_balance_minor: toMinor(d.get('open') || '0'), is_active: true, created_at: new Date().toISOString() });
+  await save();
+  ok(`Client added: ${name}`);
+}
+async function onBackup(d) {
+  await unlockPass(record, d.get('pass'));
+  const bytes = await backupEncrypt(d.get('pass'), enc.encode(JSON.stringify(S)));
+  const url = URL.createObjectURL(new Blob([bytes], { type: 'application/octet-stream' }));
+  Object.assign(document.createElement('a'), { href: url, download: `ast-logs-${localDate()}.astlogs` }).click();
+  setTimeout(() => URL.revokeObjectURL(url), 2000);
+  ok('Encrypted backup downloaded.');
+}
+async function onRestore(d) {
+  const file = d.get('file');
+  if (!file || !file.size) throw new Error('Choose a .astlogs file');
+  const obj = JSON.parse(dec.decode(await backupDecrypt(d.get('pass'), new Uint8Array(await file.arrayBuffer()))));
+  if (!obj || !Array.isArray(obj.clients) || !Array.isArray(obj.entries) || !obj.meta) throw new Error('Backup content is not valid');
+  await kvSet('pre-restore', await sealJSON(S));
+  S = { ...obj, lockMinutes: obj.lockMinutes || 10, seq: obj.seq || 0 };
+  await save();
+  ok('Backup restored. Previous data is kept as a local pre-restore copy.');
+}
+async function onRotate(d) {
+  await unlockPass(record, d.get('pass'));
+  const r = await rotate(record, dek);
+  record = r.record;
+  await kvSet('vault', record);
+  newCodeText = r.code;
+  ok('New recovery code generated. Store it now; the old one no longer works.');
+}
+
+// ===== Event wiring =====
+document.addEventListener('click', async (e) => {
+  const b = e.target.closest('[data-act]');
+  if (!b || !acts[b.dataset.act]) return;
+  bump();
+  try { await acts[b.dataset.act](b); } catch (err) { fail(err.message); }
+});
+document.addEventListener('change', async (e) => {
+  const t = e.target, a = t.dataset.act;
+  if (!a) return;
+  bump();
+  try {
+    if (a === 'filter') { ledgerFilter = t.value; render(); }
+    if (a === 'period') { repFrom = $('#pf').value; repTo = $('#pt').value; lastSt = null; render(); }
+    if (a === 'lockmin') { S.lockMinutes = Number(t.value); await save(); ok('Auto-lock updated'); }
+  } catch (err) { fail(err.message); }
+});
+document.addEventListener('submit', async (e) => {
+  e.preventDefault();
+  const f = e.target, kind = f.dataset.form, d = new FormData(f);
+  bump();
+  try {
+    if (kind === 'setup') await onSetup(d);
+    else if (kind === 'ack') await onAck();
+    else if (kind === 'unlock') { dek = await unlockPass(record, d.get('pass')); await openApp(); }
+    else if (kind === 'recover') { dek = await unlockRec(record, d.get('code')); await openApp(); }
+    else if (kind === 'entry') await onEntry(f, d);
+    else if (kind === 'client') await onClient(d);
+    else if (kind === 'backup') await onBackup(d);
+    else if (kind === 'restore') await onRestore(d);
+    else if (kind === 'rotate') await onRotate(d);
+    if (kind === 'entry' || kind === 'client' || kind === 'backup' || kind === 'restore' || kind === 'rotate') f.reset?.();
+  } catch (err) { fail(err.message); }
+});
+$('#lockBtn').onclick = lock;
+document.addEventListener('pointerdown', bump);
+document.addEventListener('keydown', bump);
+document.addEventListener('visibilitychange', () => {
+  if (document.hidden) hiddenAt = Date.now();
+  else if (S && hiddenAt && Date.now() - hiddenAt > (S.lockMinutes || 10) * 6e4) lock();
+});
+
+// ===== Boot =====
+record = (await kvGet('vault')) || null;
+render();
+</script>
+</body>
+</html>
