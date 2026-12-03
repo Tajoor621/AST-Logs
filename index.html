@@ -4,7 +4,7 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
-<meta name="theme-color" content="#1d4ed8">
+<meta name="theme-color" content="#2457d6">
 <title>AST-Logs | Fleet & Accounts</title>
 <link rel="manifest" href="./manifest.webmanifest">
 <link rel="icon" href="./logo.png" type="image/png">
@@ -44,14 +44,29 @@ th,td{text-align:left;padding:7px 6px;border-bottom:1px solid var(--bd)}
 .stats{display:grid;grid-template-columns:repeat(auto-fit,minmax(190px,1fr));gap:12px}
 .big{font-size:22px;font-weight:700}
 .voided td{text-decoration:line-through;color:var(--mut)}
-.hero{padding:22px;border-radius:16px;background:linear-gradient(125deg,#173b86,#285ed9);color:white;margin-bottom:16px}.hero .muted{color:#dbeafe}.toolbar{display:flex;flex-wrap:wrap;gap:8px;align-items:center}.pill{display:inline-block;padding:3px 8px;border-radius:999px;background:rgba(37,99,235,.1);color:var(--acc);font-size:12px}.small{font-size:12px}.table-scroll{overflow:auto}button.d{color:var(--bad)}@media(max-width:600px){main{padding:12px}.card{padding:14px}header{padding:10px}}</style>
+.hero{padding:22px;border-radius:16px;background:linear-gradient(125deg,#173b86,#285ed9);color:white;margin-bottom:16px}.hero .muted{color:#dbeafe}.toolbar{display:flex;flex-wrap:wrap;gap:8px;align-items:center}.pill{display:inline-block;padding:3px 8px;border-radius:999px;background:rgba(37,99,235,.1);color:var(--acc);font-size:12px}.small{font-size:12px}.table-scroll{overflow:auto}button.d{color:var(--bad)}
+.cashbook{color:#111;background:#fff;padding:8px 4px 16px;font:15px Calibri,"Segoe UI",Arial,sans-serif;max-width:880px}
+.cashbook .mark{display:flex;justify-content:center;margin-top:6px}
+.cashbook .mark img,.cashbook .mark svg{width:64px;height:64px;border-radius:14px}
+.cashbook h1{text-align:center;font-size:28px;letter-spacing:.06em;margin:14px 0;font-weight:700;color:#111}
+.cashbook .asof{margin:0 0 12px;font-size:16px;color:#111}
+.cashbook table{width:100%;border-collapse:collapse;display:table;white-space:normal;overflow:visible}
+.cashbook th{background:#d9d9d9;border:1px solid #8d8d8d;padding:8px 10px;text-align:left;font-weight:650;font-size:15px;letter-spacing:0;text-transform:none;color:#111}
+.cashbook td{border:1px solid #b5b5b5;padding:8px 10px;background:#fff;color:#111;vertical-align:middle}
+.cashbook td.out{background:#f4b6c8}
+.cashbook .num,.cashbook th.num{text-align:right;font-variant-numeric:tabular-nums;white-space:nowrap}
+.cashbook h2{font-size:20px;margin:18px 0 8px;font-weight:700;color:#111}
+.cashbook .sum{width:280px;margin:0 0 0 48px}
+.cashbook .thanks{margin-top:22px;font-size:16px}
+.cashbook .docno{margin:6px 0 0;color:#64748b;font-size:12px}
+@media(max-width:600px){main{padding:12px}.card{padding:14px}header{padding:10px}.cashbook h1{font-size:22px}.cashbook .sum{width:100%;margin:0}}</style>
 </head>
 <body>
 <header id="hdr" hidden><span class="brand"><img src="./logo.jpg" alt="AST-Logs logo" width="36" height="36">AST-Logs</span><nav id="nav"></nav><button id="lockBtn">Lock</button></header>
 <main id="app"></main>
 <script type="module">
 import { taxiCommissionMinor, createTaxiRevenueEntry, validateTaxiAssignment } from './taxi.mjs';
-import { a4Document, excelWorkbook } from './src/export/documents.mjs';
+import { a4Document, excelWorkbook, cashbookMarkup } from './src/export/documents.mjs';
 // AST-Logs logo is integrated in this module: header, letterhead, A4 paper, and Excel sheets.
 // ===== Helpers =====
 const $ = (s) => document.querySelector(s);
@@ -242,59 +257,85 @@ function receiptList(client, from, to) {
     .sort((a, b) => a.business_date.localeCompare(b.business_date) || a.created_at.localeCompare(b.created_at));
 }
 const slipNo = (e) => `RCT-${e.business_date.split('-').join('')}-${e.id.slice(0, 4).toUpperCase()}`;
+const MONTHS = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'];
+function prettyDate(iso) {
+  const m = /^(\d{4})-(\d{2})-(\d{2})$/.exec(iso || '');
+  if (!m) return iso || '';
+  return `${Number(m[3])}-${MONTHS[Number(m[2]) - 1]}-${m[1]}`;
+}
+function cashbookFrom(st) {
+  let pos = 0;
+  const rows = [];
+  const major = (minor) => Number((minor / 100).toFixed(2));
+  if (st.opening) {
+    const owed = st.opening > 0;
+    const amt = Math.abs(st.opening);
+    pos = -st.opening;
+    rows.push({
+      date: prettyDate(st.from),
+      notes: 'Opening balance',
+      cashIn: owed ? null : major(amt),
+      cashOut: owed ? major(amt) : null,
+      balance: major(pos),
+    });
+  }
+  for (const e of st.lines) {
+    const cashIn = e.type === 'receipt' ? e.amount_minor : 0;
+    const cashOut = e.type === 'fare' ? e.amount_minor : 0;
+    pos += cashIn - cashOut;
+    rows.push({
+      date: prettyDate(e.business_date),
+      notes: (e.description || '').trim() || (e.type === 'fare' ? 'Fare' : (e.payment_method || 'Payment')),
+      cashIn: cashIn ? major(cashIn) : null,
+      cashOut: cashOut ? major(cashOut) : null,
+      balance: major(pos),
+    });
+  }
+  const totalOutMinor = rows.reduce((s, r) => s + Math.round((r.cashOut || 0) * 100), 0);
+  const totalInMinor = rows.reduce((s, r) => s + Math.round((r.cashIn || 0) * 100), 0);
+  const summary = [['Total', major(totalOutMinor)]];
+  if (totalInMinor) summary.push(['Received', major(totalInMinor)], ['Balance', major(pos)]);
+  return { rows, summary, asOf: prettyDate(st.to), title: st.name };
+}
 function statementPaper() {
   if (!lastSt) throw new Error('Generate a statement first');
-  const cur = S.meta.currency;
+  const book = cashbookFrom(lastSt);
   return a4Document({
-    heading: 'Client statement',
-    docNo: lastSt.number,
-    business: S.meta.business,
-    currency: cur,
+    kind: 'cashbook',
+    title: book.title,
+    asOf: book.asOf,
     logoHref,
-    meta: [['Client', lastSt.name], ['Period', `${lastSt.from} to ${lastSt.to}`], ['Business', S.meta.business], ['Currency', cur]],
-    columns: ['Date', 'Item', 'Note', 'Amount'],
-    rows: lastSt.lines.map((e) => [
-      e.business_date,
-      e.type === 'fare' ? 'Fare' : 'Payment',
-      e.type === 'receipt' ? (e.payment_method || e.description || '') : (e.description || ''),
-      (e.type === 'fare' ? e.amount_minor : -e.amount_minor) / 100,
-    ]),
-    totals: [
-      ['Opening balance', lastSt.opening / 100],
-      ['Fares', lastSt.fares / 100],
-      ['Payments', -(lastSt.paid / 100)],
-      ['Closing balance', lastSt.closing / 100],
-    ],
-    footer: 'This statement reflects direct fares only.',
+    currency: S.meta.currency,
+    docNo: lastSt.number,
+    rows: book.rows,
+    summary: book.summary,
+    thanks: 'Thanks for your business',
   });
 }
 function statementBook() {
   if (!lastSt) throw new Error('Generate a statement first');
-  const cur = S.meta.currency;
+  const book = cashbookFrom(lastSt);
+  const head = ['Date', 'Notes', 'Cash In', 'Cash Out', 'Balance'].map((h) => ({ v: h, header: true }));
   return excelWorkbook([{
     name: 'Statement',
     rows: [
-      [{ v: 'AST-Logs', header: true }, { v: S.meta.business, header: true }],
-      ['Document', 'Client statement'],
-      ['Number', lastSt.number],
-      ['Client', lastSt.name],
-      ['Period', `${lastSt.from} to ${lastSt.to}`],
-      ['Currency', cur],
+      [{ v: String(book.title || 'Statement').toUpperCase(), header: true }],
+      [book.asOf],
       [],
-      ['Date', 'Item', 'Note', 'Amount'],
-      ...lastSt.lines.map((e) => [
-        e.business_date,
-        e.type === 'fare' ? 'Fare' : 'Payment',
-        e.type === 'receipt' ? (e.payment_method || e.description || '') : (e.description || ''),
-        (e.type === 'fare' ? e.amount_minor : -e.amount_minor) / 100,
+      head,
+      ...book.rows.map((r) => [
+        r.date,
+        r.notes,
+        r.cashIn == null ? '' : r.cashIn,
+        r.cashOut == null ? '' : { v: r.cashOut, out: true },
+        r.balance,
       ]),
       [],
-      ['Opening balance', lastSt.opening / 100],
-      ['Fares', lastSt.fares / 100],
-      ['Payments', -(lastSt.paid / 100)],
-      ['Closing balance', lastSt.closing / 100],
+      [{ v: 'Summary', header: true }],
+      ...book.summary.map(([k, v]) => [k, v]),
       [],
-      ['This statement reflects direct fares only.'],
+      ['Thanks for your business'],
+      [lastSt.number, S.meta.currency],
     ],
   }], logoBytes);
 }
@@ -371,7 +412,7 @@ function lock() {
   dek = null; S = null; pending = null; newCodeText = null; flash = null; view = 'dashboard';
   clearTimeout(idle); render();
 }
-async function openApp() { S = await openJSON(await kvGet('data')); S.vehicles ||= []; S.drivers ||= []; view = 'dashboard'; flash = null; bump(); render(); }
+async function openApp() { S = await openJSON(await kvGet('data')); S.vehicles ||= []; S.drivers ||= []; if (!TABS.some(([v]) => v === view) && view !== 'entry') view = 'dashboard'; flash = null; bump(); render(); }
 
 // ===== Views =====
 function setupView() {
@@ -494,10 +535,18 @@ function reportsView() {
   <button data-act="sheet" data-doc="${doc}">Excel sheet</button>
   <button data-act="share" data-doc="${doc}" data-fmt="a4">Share A4</button>
   <button data-act="share" data-doc="${doc}" data-fmt="xlsx">Share Excel</button></div>`;
-  const stHTML = lastSt ? `<h3>${esc(lastSt.number)} · ${esc(lastSt.name)} (${lastSt.from} to ${lastSt.to})</h3>
-  ${tbl([{ h: 'Date' }, { h: 'Item' }, { h: 'Amount', n: 1 }], lastSt.lines.map((e) => [e.business_date, e.type === 'fare' ? 'Fare' : `Payment${e.payment_method ? ` (${esc(e.payment_method)})` : ''}`, money(e.type === 'fare' ? e.amount_minor : -e.amount_minor, cur)]))}
-  <p>Opening ${money(lastSt.opening, cur)} · Fares ${money(lastSt.fares, cur)} · Payments ${money(lastSt.paid, cur)} · <b>Closing ${money(lastSt.closing, cur)}</b></p>
-  <p class="muted">This statement reflects direct fares only. Export is a clean A4 page or an Excel sheet, with the AST-Logs logo on the file.</p>
+  const book = lastSt ? cashbookFrom(lastSt) : null;
+  const stHTML = book ? `${cashbookMarkup({
+    title: book.title,
+    asOf: book.asOf,
+    logoHref: logoHref || './logo.jpg',
+    currency: cur,
+    docNo: lastSt.number,
+    rows: book.rows,
+    summary: book.summary,
+    thanks: 'Thanks for your business',
+  })}
+  <p class="muted">Cash out is a fare and cash in is a receipt. The running balance starts at zero. Export is clean A4 paper or an Excel sheet, with the AST-Logs logo on the file.</p>
   ${exportBar('statement')}` : '';
   const chosen = act.find((c) => c.id === (repClient || act[0]?.id));
   const receiptCount = chosen ? S.entries.filter((e) => e.type === 'receipt' && !e.voided_at && e.client_id === chosen.id && e.business_date >= from && e.business_date <= to).length : 0;
@@ -739,6 +788,8 @@ document.addEventListener('visibilitychange', () => {
 
 // ===== Boot =====
 record = (await kvGet('vault')) || null;
+const qView = new URLSearchParams(location.search).get('view');
+if (qView && (TABS.some(([v]) => v === qView) || qView === 'entry')) view = qView;
 ensureLogo();
 render();
 if ('serviceWorker' in navigator && location.protocol.startsWith('http')) navigator.serviceWorker.register('./sw.js').catch(() => {});

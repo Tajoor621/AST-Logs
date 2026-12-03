@@ -86,6 +86,46 @@ test('Excel sheet embeds the AST-Logs logo and keeps amounts numeric', () => {
   execFileSync('unzip', ['-t', file], { encoding: 'utf8' });
 });
 
+test('cash book statement is the A4 paper layout and paints cash out pink', () => {
+  const html = a4Document({
+    kind: 'cashbook',
+    title: 'Springs 15',
+    asOf: '30-Oct-2026',
+    rows: [
+      { date: '26-Oct-2026', notes: 'Home - Office - Home', cashIn: null, cashOut: 120, balance: -120 },
+      { date: '27-Oct-2026', notes: 'Office - Home', cashIn: null, cashOut: 60, balance: -180 },
+    ],
+    summary: [['Total', 180]],
+    thanks: 'Thanks for your business',
+    docNo: 'AST-2026-000001',
+    currency: 'AED',
+  });
+  assert.match(html, /SPRINGS 15/);
+  assert.match(html, /Cash Out/);
+  assert.match(html, /Thanks for your business/);
+  assert.match(html, /Home - Office - Home/);
+  assert.match(html, /f4b6c8/i);
+  assert.match(html, /AST-Logs logo/);
+  assert.match(html, /size:\s*A4/);
+  assert.equal(html.includes('<nav'), false);
+  assert.equal(html.includes('data-act'), false);
+  const bytes = excelWorkbook([{
+    name: 'Statement',
+    rows: [
+      [{ v: 'Date', header: true }, { v: 'Cash Out', header: true }],
+      ['26-Oct-2026', { v: 120, out: true }],
+    ],
+  }], logo);
+  const dir = mkdtempSync(join(tmpdir(), 'ast-cash-'));
+  const file = join(dir, 'book.xlsx');
+  execFileSync('python3', ['-c', 'import sys; open(sys.argv[1],"wb").write(sys.stdin.buffer.read())', file], { input: bytes });
+  const sheet = execFileSync('unzip', ['-p', file, 'xl/worksheets/sheet1.xml'], { encoding: 'utf8' });
+  const styles = execFileSync('unzip', ['-p', file, 'xl/styles.xml'], { encoding: 'utf8' });
+  assert.match(sheet, /s="3"/);
+  assert.match(sheet, /<v>120<\/v>/);
+  assert.match(styles, /FFF4B6C8/);
+});
+
 test('the app offers A4 paper, Excel, and share for statements and receipts', async () => {
   const html = await readFile(new URL('../index.html', import.meta.url), 'utf8');
   assert.match(html, /data-act="paper"/);
@@ -95,4 +135,6 @@ test('the app offers A4 paper, Excel, and share for statements and receipts', as
   assert.match(html, /sheet:\s*async/);
   assert.match(html, /share:\s*async/);
   assert.match(html, /AST-Logs logo/);
+  assert.match(html, /kind:\s*'cashbook'/);
+  assert.match(html, /Thanks for your business/);
 });

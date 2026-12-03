@@ -96,9 +96,15 @@ function xmlCell(value, ref) {
   if (typeof value === 'number' && Number.isFinite(value)) {
     return `<c r="${ref}" s="2"><v>${value}</v></c>`;
   }
-  const style = typeof value === 'object' && value && value.header ? ' s="1"' : '';
-  const raw = typeof value === 'object' && value ? value.v : value;
-  return `<c r="${ref}" t="inlineStr"${style}><is><t xml:space="preserve">${esc(safeText(raw))}</t></is></c>`;
+  if (typeof value === 'object') {
+    const raw = value.v;
+    if (typeof raw === 'number' && Number.isFinite(raw)) {
+      return `<c r="${ref}" s="${value.out ? 3 : 2}"><v>${raw}</v></c>`;
+    }
+    const style = value.header ? ' s="1"' : '';
+    return `<c r="${ref}" t="inlineStr"${style}><is><t xml:space="preserve">${esc(safeText(raw))}</t></is></c>`;
+  }
+  return `<c r="${ref}" t="inlineStr"><is><t xml:space="preserve">${esc(safeText(value))}</t></is></c>`;
 }
 
 function sheetXml(rows, withLogo) {
@@ -124,13 +130,14 @@ ${drawing}
 const STYLES = `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
 <styleSheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main">
 <fonts count="2"><font><sz val="11"/><name val="Calibri"/></font><font><b/><sz val="14"/><color rgb="FF173B86"/><name val="Calibri"/></font></fonts>
-<fills count="2"><fill><patternFill patternType="none"/></fill><fill><patternFill patternType="gray125"/></fill></fills>
+<fills count="3"><fill><patternFill patternType="none"/></fill><fill><patternFill patternType="gray125"/></fill><fill><patternFill patternType="solid"><fgColor rgb="FFF4B6C8"/><bgColor indexed="64"/></patternFill></fill></fills>
 <borders count="1"><border><left/><right/><top/><bottom/><diagonal/></border></borders>
 <cellStyleXfs count="1"><xf numFmtId="0" fontId="0" fillId="0" borderId="0"/></cellStyleXfs>
-<cellXfs count="3">
+<cellXfs count="4">
 <xf numFmtId="0" fontId="0" fillId="0" borderId="0" xfId="0"/>
 <xf numFmtId="0" fontId="1" fillId="0" borderId="0" xfId="0" applyFont="1"/>
 <xf numFmtId="4" fontId="0" fillId="0" borderId="0" xfId="0" applyNumberFormat="1"/>
+<xf numFmtId="4" fontId="0" fillId="2" borderId="0" xfId="0" applyNumberFormat="1" applyFill="1"/>
 </cellXfs>
 </styleSheet>`;
 
@@ -213,8 +220,82 @@ function mark(logoHref) {
   return LOGO_SVG;
 }
 
+function plain(n) {
+  if (n == null || n === '') return '';
+  const v = Number(n);
+  if (!Number.isFinite(v)) return '';
+  const body = Number.isInteger(Math.abs(v)) ? String(Math.abs(v)) : Math.abs(v).toFixed(2);
+  return v < 0 ? `-${body}` : body;
+}
+
+const CASHBOOK_CSS = `
+.cashbook{color:#111;background:#fff;padding:6mm 0 10mm;font:12pt Calibri,"Segoe UI",Arial,sans-serif}
+.cashbook .mark{display:flex;justify-content:center;margin-top:4mm}
+.cashbook .mark img,.cashbook .mark svg{width:16mm;height:16mm;border-radius:3.5mm}
+.cashbook h1{text-align:center;font-size:18pt;letter-spacing:.06em;margin:8mm 0 8mm;font-weight:700;color:#111}
+.cashbook .asof{margin:0 0 5mm;font-size:11pt;color:#111}
+.cashbook table{width:100%;border-collapse:collapse;display:table;white-space:normal;overflow:visible}
+.cashbook th{background:#d9d9d9;border:1px solid #8d8d8d;padding:2mm 2.2mm;text-align:left;font-weight:650;font-size:11pt;letter-spacing:0;text-transform:none;color:#111}
+.cashbook td{border:1px solid #b5b5b5;padding:2mm 2.2mm;background:#fff;color:#111;vertical-align:middle}
+.cashbook td.out{background:#f4b6c8}
+.cashbook .num,.cashbook th.num{text-align:right;font-variant-numeric:tabular-nums;white-space:nowrap}
+.cashbook h2{font-size:13pt;margin:8mm 0 3mm;font-weight:700;color:#111}
+.cashbook .sum{width:70mm;margin:0 0 0 22mm}
+.cashbook .thanks{margin-top:12mm;font-size:12pt}
+.cashbook .docno{margin:2mm 0 0;color:#64748b;font-size:9pt}
+`;
+
+// Cash-book statement: centered name, date, Cash In / Cash Out / Balance. AST-Logs logo sits above the title.
+export function cashbookMarkup(doc) {
+  const title = esc(String(doc.title || 'Statement').toUpperCase());
+  const body = (doc.rows || []).map((r) => {
+    const hasOut = r.cashOut != null && r.cashOut !== '';
+    return `<tr><td>${esc(r.date)}</td><td>${esc(r.notes)}</td><td class="num">${esc(plain(r.cashIn))}</td><td class="num${hasOut ? ' out' : ''}">${hasOut ? esc(plain(r.cashOut)) : ''}</td><td class="num">${esc(plain(r.balance))}</td></tr>`;
+  }).join('');
+  const summary = (doc.summary || []).map(([k, v]) => `<tr><td>${esc(k)}</td><td class="num">${esc(plain(v))}</td></tr>`).join('');
+  return `<section class="cashbook">
+<div class="mark">${mark(doc.logoHref)}</div>
+<h1>${title}</h1>
+<p class="asof">${esc(doc.asOf || '')}</p>
+<table>
+<thead><tr><th>Date</th><th>Notes</th><th class="num">Cash In</th><th class="num">Cash Out</th><th class="num">Balance</th></tr></thead>
+<tbody>${body || '<tr><td colspan="5">No lines in this period.</td></tr>'}</tbody>
+</table>
+<h2>Summary</h2>
+<table class="sum"><tbody>${summary}</tbody></table>
+<p class="thanks">${esc(doc.thanks || 'Thanks for your business')}</p>
+${doc.docNo ? `<p class="docno">${esc(doc.docNo)}${doc.currency ? ` · ${esc(doc.currency)}` : ''}</p>` : ''}
+</section>`;
+}
+
+function cashbookPage(doc) {
+  return `<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>${esc(doc.docNo || doc.title || 'AST-Logs statement')}</title>
+<style>
+@page{size:A4;margin:14mm}
+*{box-sizing:border-box}
+html,body{margin:0;background:#fff;color:#111}
+.page{width:182mm;margin:0 auto}
+${CASHBOOK_CSS}
+.noprint{position:sticky;top:0;background:#173b86;color:#fff;padding:8px 12px;display:flex;gap:8px;align-items:center}
+.noprint button{background:#fff;color:#173b86;border:0;border-radius:8px;padding:8px 12px;font:inherit;font-weight:700}
+@media print{.noprint{display:none}body{-webkit-print-color-adjust:exact;print-color-adjust:exact}.page{width:auto}}
+</style>
+</head>
+<body>
+<div class="noprint"><button onclick="print()">Print A4</button><span>AST-Logs logo · clean A4 paper</span></div>
+<main class="page">${cashbookMarkup(doc)}</main>
+</body>
+</html>`;
+}
+
 // Clean A4 stationery. No app chrome. logoHref should be a data URL so a shared file still shows the AST-Logs logo.
 export function a4Document(doc) {
+  if (doc.kind === 'cashbook') return cashbookPage(doc);
   const logo = mark(doc.logoHref);
   const meta = (doc.meta || []).map(([k, v]) => `<div><span>${esc(k)}</span><b>${esc(v)}</b></div>`).join('');
   const head = (doc.columns || []).map((c, i) => `<th class="${i === doc.columns.length - 1 ? 'num' : ''}">${esc(c)}</th>`).join('');
