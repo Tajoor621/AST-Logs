@@ -67,6 +67,8 @@ th,td{text-align:left;padding:7px 6px;border-bottom:1px solid var(--bd)}
 <script type="module">
 import { taxiCommissionMinor, createTaxiRevenueEntry, validateTaxiAssignment } from './taxi.mjs';
 import { a4Document, excelWorkbook, cashbookMarkup, cashbookFrom } from './src/export/documents.mjs';
+import { balanceOn, statement as checkedStatement } from './src/domain/ledger.mjs';
+import { validateBooks } from './src/domain/validate.mjs';
 // AST-Logs logo is integrated in this module: header, letterhead, A4 paper, and Excel sheets.
 // ===== Helpers =====
 const $ = (s) => document.querySelector(s);
@@ -214,12 +216,46 @@ async function openJSON(sealed) {
   const k = await subtle.importKey('raw', dek, 'AES-GCM', false, ['decrypt']);
   return JSON.parse(dec.decode(await subtle.decrypt({ name: 'AES-GCM', iv: sealed.iv }, k, sealed.ct)));
 }
-const save = async () => kvSet('data', await sealJSON(S));
+const save = async () => {
+  refreshAudit();
+  if (!audit.ok) throw new Error(audit.errors[0].message);
+  await kvSet('data', await sealJSON(S));
+};
 
 // ===== App state =====
 let record = null, dek = null, S = null, pending = null, view = 'dashboard', flash = null, newCodeText = null;
 let draftType = 'fare', ledgerFilter = 'all', repFrom = null, repTo = null, repClient = null, lastSt = null, idle = 0, hiddenAt = 0, taxiEdit = null, clientEdit = null;
 let logoBytes = null, logoHref = '';
+let audit = { ok: true, errors: [], warnings: [] };
+function crossCheckBooks() {
+  const drift = [];
+  const asOf = '9999-12-31';
+  for (const c of S.clients || []) {
+    const inline = bal(c, S.entries, (e) => e.business_date <= asOf);
+    if (inline !== balanceOn(c, S.entries, asOf)) drift.push({ level: 'error', code: 'drift', message: `${c.name}: the on-screen balance does not match the checked ledger.` });
+    const st = statement(c, S.entries, '0001-01-01', asOf, 'check');
+    const off = checkedStatement(c, S.entries, { from: '0001-01-01', to: asOf, number: 'check' });
+    if (st.opening !== off.opening_minor || st.fares !== off.fares_minor || st.paid !== off.paid_minor || st.closing !== off.closing_minor) {
+      drift.push({ level: 'error', code: 'drift', message: `${c.name}: the statement does not match the checked totals.` });
+    }
+  }
+  return drift;
+}
+function refreshAudit() {
+  const report = validateBooks(S, { today: localDate() });
+  const drift = crossCheckBooks();
+  audit = { ok: report.ok && drift.length === 0, errors: [...report.errors, ...drift], warnings: report.warnings };
+}
+function auditBanner() {
+  const items = [...(audit.errors || []), ...(audit.warnings || [])];
+  if (!items.length) return '';
+  return `<div class="card"><h2>Data check</h2><ul>${items.slice(0, 6).map((i) => `<li class="${i.level === 'error' ? 'err' : ''}">${esc(i.message)}</li>`).join('')}</ul></div>`;
+}
+function auditList() {
+  const items = [...(audit.errors || []), ...(audit.warnings || [])];
+  if (!items.length) return '<p class="ok">Automatic data check passed. Balances, fares, payments, and taxi shares agree.</p>';
+  return `<ul>${items.map((i) => `<li class="${i.level === 'error' ? 'err' : ''}">${esc(i.message)}</li>`).join('')}</ul>`;
+}
 const brandLockup = `<img class="lockup" src="./lockup.jpg" alt="AST-Logs logo">`;
 
 async function ensureLogo() {
@@ -411,7 +447,7 @@ function lock() {
   dek = null; S = null; pending = null; newCodeText = null; flash = null; view = 'dashboard';
   clearTimeout(idle); render();
 }
-async function openApp() { S = await openJSON(await kvGet('data')); S.vehicles ||= []; S.drivers ||= []; if (!TABS.some(([v]) => v === view) && view !== 'entry') view = 'dashboard'; flash = null; bump(); render(); }
+async function openApp() { S = await openJSON(await kvGet('data')); S.vehicles ||= []; S.drivers ||= []; if (!TABS.some(([v]) => v === view) && view !== 'entry') view = 'dashboard'; refreshAudit(); flash = null; bump(); render(); }
 
 // ===== Views =====
 function setupView() {
@@ -441,7 +477,7 @@ function dashboardView() {
   const fares = (from, to) => sumOf(S.entries.filter((e) => e.type === 'fare' && !e.voided_at && e.business_date >= from && e.business_date <= to));
   const owing = S.clients.filter((c) => c.is_active).map((c) => ({ c, b: bal(c, S.entries, (e) => e.business_date <= t) })).filter((x) => x.b > 0).sort((a, b) => b.b - a.b);
   const outstanding = owing.reduce((s, x) => s + x.b, 0);
-  return `<div class="stats">
+  return `${auditBanner()}<div class="stats">
   <div class="card"><div class="muted">Outstanding</div><div class="big">${money(outstanding, cur)}</div></div>
   <div class="card"><div class="muted">Fares today</div><div class="big">${money(fares(t, t), cur)}</div></div>
   <div class="card"><div class="muted">Fares this month</div><div class="big">${money(fares(month, t), cur)}</div></div></div>
@@ -579,6 +615,7 @@ function settingsView() {
   <label><input type="checkbox" required style="width:auto"> I understand current data will be replaced</label><button class="p">Restore</button></form></div>
   <div class="card"><h2>Recovery code</h2><form data-form="rotate"><label>Passphrase</label><input name="pass" type="password" required><button class="p">Generate new recovery code</button></form>
   ${newCodeText ? `<p class="big" style="word-break:break-all">${esc(newCodeText)}</p><p class="muted">The previous code no longer works. Store this one now.</p>` : ''}</div>
+  <div class="card"><h2>Data check</h2><p class="muted">Runs on unlock and before every save. A failed check is not written into the encrypted books.</p>${auditList()}<button type="button" data-act="audit">Run data check</button></div>
   <div class="card"><button class="d" data-act="lock">Lock now</button></div>`;
 }
 
@@ -609,6 +646,7 @@ const acts = {
   },
   thismonth: () => { const t = localDate(); repFrom = `${t.slice(0, 8)}01`; repTo = t; flash = null; render(); },
   alldates: () => { repFrom = null; repTo = null; flash = null; render(); },
+  audit: () => { refreshAudit(); if (audit.ok) ok('Data check passed.'); else fail(audit.errors[0].message); },
   paper: async (b) => {
     const file = await brandedFile(b.dataset.doc, 'a4');
     showPaper(file.data, file.name);
@@ -708,6 +746,9 @@ async function onRestore(d) {
   if (!file || !file.size) throw new Error('Choose a .astlogs file');
   const obj = JSON.parse(dec.decode(await backupDecrypt(d.get('pass'), new Uint8Array(await file.arrayBuffer()))));
   if (!obj || !Array.isArray(obj.clients) || !Array.isArray(obj.entries) || !obj.meta) throw new Error('Backup content is not valid');
+  const restored = { ...obj, vehicles: obj.vehicles || [], drivers: obj.drivers || [], lockMinutes: obj.lockMinutes || 10, seq: obj.seq || 0 };
+  const report = validateBooks(restored, { today: localDate() });
+  if (!report.ok) throw new Error(report.errors[0].message);
   await kvSet('pre-restore', await sealJSON(S));
   S = { ...obj, vehicles: obj.vehicles || [], drivers: obj.drivers || [], lockMinutes: obj.lockMinutes || 10, seq: obj.seq || 0 };
   await save();

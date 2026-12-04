@@ -10,6 +10,7 @@ AST-Logs is a zero-cost, client-side accounting and taxi fleet workbook designed
 - **Reports:** period-based P&L, receivables aging, client statements and receipt files. The client statement is a live cash book (Date, Notes, Cash In, Cash Out, Balance) for the selected dates, defaulting to every trip. Its running balance is cash in minus cash out and matches the client balance with the sign flipped. The same book is clean A4 paper or an Excel sheet. Receipts stay one slip per payment. The AST-Logs logo is integrated on every file, and the same A4 or Excel choice is available when sharing.
 - **Taxi Fleet module:** vehicle registry, driver registry, driver-to-vehicle assignment, daily or individual taxi revenue, trip count and distance notes, driver-share calculation, fleet-share calculation, taxi revenue history and CSV export.
 - **Backups:** encrypted `.astlogs` export and passphrase-protected restore; restore creates a local pre-restore snapshot first.
+- **Data check:** on unlock and before every save, the books are checked automatically. Amounts, dates, client links, taxi shares, and the statement-to-balance reconciliation must agree. Errors are refused. Warnings, such as a credit balance or a future date, are shown and still saved. The AST-Logs logo stays on the statement files.
 - **Offline install:** web app manifest, icon, and service-worker cache for the static app shell.
 - **Responsive UI:** works on mobile and desktop, with system light/dark appearance.
 
@@ -30,7 +31,7 @@ npm test
 npm run check
 ```
 
-The test suite covers ledger calculations, vault encryption/recovery/backup integrity, taxi commission, and branded A4 paper plus Excel exports. The AST-Logs logo is integrated in the app shell and on every statement and receipt file.
+The test suite covers ledger calculations, automatic data checks, vault encryption/recovery/backup integrity, taxi commission, and branded A4 paper plus Excel exports. The AST-Logs logo is integrated in the app shell and on every statement and receipt file.
 
 ## Data and security notes
 
