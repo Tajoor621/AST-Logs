@@ -66,7 +66,7 @@ th,td{text-align:left;padding:7px 6px;border-bottom:1px solid var(--bd)}
 <main id="app"></main>
 <script type="module">
 import { taxiCommissionMinor, createTaxiRevenueEntry, validateTaxiAssignment } from './taxi.mjs';
-import { a4Document, excelWorkbook, cashbookMarkup } from './src/export/documents.mjs';
+import { a4Document, excelWorkbook, cashbookMarkup, cashbookFrom } from './src/export/documents.mjs';
 // AST-Logs logo is integrated in this module: header, letterhead, A4 paper, and Excel sheets.
 // ===== Helpers =====
 const $ = (s) => document.querySelector(s);
@@ -238,12 +238,26 @@ async function ensureLogo() {
   }
 }
 const fileSafe = (s) => String(s || 'ast-logs').replace(/[^\w.-]+/g, '-').replace(/^-+|-+$/g, '').slice(0, 80) || 'ast-logs';
-function reportPeriod() {
+function reportBounds() {
   const t = localDate();
-  const from = repFrom || `${t.slice(0, 8)}01`;
+  const dates = (S?.entries || []).filter((e) => !e.voided_at && e.business_date).map((e) => e.business_date).sort();
+  const from = repFrom || dates[0] || `${t.slice(0, 8)}01`;
   const to = repTo || t;
-  if (from > to) throw new Error('"From" must be on or before "To"');
-  return { from, to };
+  return { from, to, invalid: from > to };
+}
+function liveStatement(number) {
+  const c = activeClient();
+  const { from, to, invalid } = reportBounds();
+  if (invalid) throw new Error('"From" must be on or before "To"');
+  return { ...statement(c, S.entries, from, to, number || ''), name: c.name };
+}
+async function stampedStatement() {
+  const preview = liveStatement('');
+  S.seq = (S.seq || 0) + 1;
+  const { to } = reportBounds();
+  const number = `AST-${to.slice(0, 4)}-${String(S.seq).padStart(6, '0')}`;
+  await save();
+  return { ...preview, number };
 }
 function activeClient() {
   const act = S.clients.filter((c) => c.is_active);
@@ -257,48 +271,8 @@ function receiptList(client, from, to) {
     .sort((a, b) => a.business_date.localeCompare(b.business_date) || a.created_at.localeCompare(b.created_at));
 }
 const slipNo = (e) => `RCT-${e.business_date.split('-').join('')}-${e.id.slice(0, 4).toUpperCase()}`;
-const MONTHS = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'];
-function prettyDate(iso) {
-  const m = /^(\d{4})-(\d{2})-(\d{2})$/.exec(iso || '');
-  if (!m) return iso || '';
-  return `${Number(m[3])}-${MONTHS[Number(m[2]) - 1]}-${m[1]}`;
-}
-function cashbookFrom(st) {
-  let pos = 0;
-  const rows = [];
-  const major = (minor) => Number((minor / 100).toFixed(2));
-  if (st.opening) {
-    const owed = st.opening > 0;
-    const amt = Math.abs(st.opening);
-    pos = -st.opening;
-    rows.push({
-      date: prettyDate(st.from),
-      notes: 'Opening balance',
-      cashIn: owed ? null : major(amt),
-      cashOut: owed ? major(amt) : null,
-      balance: major(pos),
-    });
-  }
-  for (const e of st.lines) {
-    const cashIn = e.type === 'receipt' ? e.amount_minor : 0;
-    const cashOut = e.type === 'fare' ? e.amount_minor : 0;
-    pos += cashIn - cashOut;
-    rows.push({
-      date: prettyDate(e.business_date),
-      notes: (e.description || '').trim() || (e.type === 'fare' ? 'Fare' : (e.payment_method || 'Payment')),
-      cashIn: cashIn ? major(cashIn) : null,
-      cashOut: cashOut ? major(cashOut) : null,
-      balance: major(pos),
-    });
-  }
-  const totalOutMinor = rows.reduce((s, r) => s + Math.round((r.cashOut || 0) * 100), 0);
-  const totalInMinor = rows.reduce((s, r) => s + Math.round((r.cashIn || 0) * 100), 0);
-  const summary = [['Total', major(totalOutMinor)]];
-  if (totalInMinor) summary.push(['Received', major(totalInMinor)], ['Balance', major(pos)]);
-  return { rows, summary, asOf: prettyDate(st.to), title: st.name };
-}
 function statementPaper() {
-  if (!lastSt) throw new Error('Generate a statement first');
+  if (!lastSt) throw new Error('Choose a client first');
   const book = cashbookFrom(lastSt);
   return a4Document({
     kind: 'cashbook',
@@ -313,7 +287,7 @@ function statementPaper() {
   });
 }
 function statementBook() {
-  if (!lastSt) throw new Error('Generate a statement first');
+  if (!lastSt) throw new Error('Choose a client first');
   const book = cashbookFrom(lastSt);
   const head = ['Date', 'Notes', 'Cash In', 'Cash Out', 'Balance'].map((h) => ({ v: h, header: true }));
   return excelWorkbook([{
@@ -332,7 +306,7 @@ function statementBook() {
       ]),
       [],
       [{ v: 'Summary', header: true }],
-      ...book.summary.map(([k, v]) => [k, v]),
+      ...book.summary,
       [],
       ['Thanks for your business'],
       [lastSt.number, S.meta.currency],
@@ -341,7 +315,8 @@ function statementBook() {
 }
 function receiptsPaper() {
   const c = activeClient();
-  const { from, to } = reportPeriod();
+  const { from, to, invalid } = reportBounds();
+  if (invalid) throw new Error('"From" must be on or before "To"');
   const list = receiptList(c, from, to);
   if (!list.length) throw new Error('No receipts in this period');
   return a4Document({
@@ -361,7 +336,8 @@ function receiptsPaper() {
 }
 function receiptsBook() {
   const c = activeClient();
-  const { from, to } = reportPeriod();
+  const { from, to, invalid } = reportBounds();
+  if (invalid) throw new Error('"From" must be on or before "To"');
   const list = receiptList(c, from, to);
   if (!list.length) throw new Error('No receipts in this period');
   return excelWorkbook([{
@@ -378,6 +354,28 @@ function receiptsBook() {
     ],
   }], logoBytes);
 }
+function showPaper(html, name) {
+  const blob = new Blob([html], { type: 'text/html;charset=utf-8' });
+  const url = URL.createObjectURL(blob);
+  document.getElementById('paper-view')?.remove();
+  const wrap = document.createElement('div');
+  wrap.id = 'paper-view';
+  wrap.style.cssText = 'position:fixed;inset:0;z-index:80;background:#fff;display:flex;flex-direction:column';
+  wrap.innerHTML = `<div style="display:flex;gap:8px;padding:10px;background:#173b86">
+    <button type="button" id="paper-print" style="background:#fff;color:#173b86;border:0;border-radius:8px;padding:8px 12px;font-weight:700">Print</button>
+    <button type="button" id="paper-save" style="background:#fff;color:#173b86;border:0;border-radius:8px;padding:8px 12px;font-weight:700">Download</button>
+    <button type="button" id="paper-close" style="background:transparent;color:#fff;border:1px solid #fff;border-radius:8px;padding:8px 12px">Close</button>
+  </div><iframe id="paper-frame" title="AST-Logs paper" style="flex:1;border:0;width:100%;background:#fff"></iframe>`;
+  document.body.appendChild(wrap);
+  const frame = wrap.querySelector('#paper-frame');
+  frame.src = url;
+  wrap.querySelector('#paper-print').onclick = () => {
+    try { frame.contentWindow.focus(); frame.contentWindow.print(); }
+    catch { saveBytes(name, 'text/html;charset=utf-8', html); }
+  };
+  wrap.querySelector('#paper-save').onclick = () => saveBytes(name, 'text/html;charset=utf-8', html);
+  wrap.querySelector('#paper-close').onclick = () => { URL.revokeObjectURL(url); wrap.remove(); };
+}
 function saveBytes(name, type, data) {
   const blob = data instanceof Uint8Array ? new Blob([data], { type }) : new Blob([data], { type });
   const url = URL.createObjectURL(blob);
@@ -387,18 +385,19 @@ function saveBytes(name, type, data) {
 }
 async function brandedFile(doc, fmt) {
   await ensureLogo();
+  if (doc === 'statement') lastSt = await stampedStatement();
   const htmlType = 'text/html;charset=utf-8';
   const sheetType = 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet';
   if (doc === 'statement' && fmt === 'a4') return { name: `${fileSafe(lastSt?.number || 'statement')}.html`, type: htmlType, data: statementPaper() };
   if (doc === 'statement' && fmt === 'xlsx') return { name: `${fileSafe(lastSt?.number || 'statement')}.xlsx`, type: sheetType, data: statementBook() };
   if (doc === 'receipts' && fmt === 'a4') {
     const c = activeClient();
-    const { from } = reportPeriod();
+    const { from } = reportBounds();
     return { name: `${fileSafe(`receipts-${c.name}-${from}`)}.html`, type: htmlType, data: receiptsPaper() };
   }
   if (doc === 'receipts' && fmt === 'xlsx') {
     const c = activeClient();
-    const { from } = reportPeriod();
+    const { from } = reportBounds();
     return { name: `${fileSafe(`receipts-${c.name}-${from}`)}.xlsx`, type: sheetType, data: receiptsBook() };
   }
   throw new Error('Unknown export');
@@ -457,13 +456,15 @@ function entryView() {
   const tabs = ['fare', 'receipt', 'expense'].map((x) => `<button class="${x === t ? 'p' : ''}" data-act="type" data-type="${x}">${x[0].toUpperCase() + x.slice(1)}</button>`).join(' ');
   const needsClient = t !== 'expense';
   if (needsClient && !act.length) return '<div class="card"><h2>Record</h2><p>Add an active client first.</p></div>';
-  const clientSel = `<div><label>Client</label><select name="client" required>${act.map((c) => `<option value="${c.id}">${esc(c.name)}</option>`).join('')}</select></div>`;
+  const fareOf = (c) => ((c.default_fare_minor || 0) / 100).toFixed(2);
+  const clientSel = `<div><label>Client</label><select name="client" required>${act.map((c) => `<option value="${c.id}" data-fare="${fareOf(c)}">${esc(c.name)}</option>`).join('')}</select></div>`;
   const catSel = `<div><label>Category</label><select name="category">${CATS.map((c) => `<option>${c}</option>`).join('')}</select></div>`;
+  const fareValue = t === 'fare' && act[0]?.default_fare_minor ? ` value="${fareOf(act[0])}"` : '';
   return `<div class="card"><h2>Record</h2><div>${tabs}</div>
   <form data-form="entry" data-type="${t}"><div class="row">
   ${needsClient ? clientSel : catSel}
   <div><label>Date</label><input type="date" name="date" value="${localDate()}" required></div>
-  <div><label>Amount (${esc(cur)})</label><input name="amount" inputmode="decimal" placeholder="0.00" required></div>
+  <div><label>Amount (${esc(cur)})</label><input name="amount" inputmode="decimal" placeholder="0.00" required${fareValue}></div>
   ${t === 'fare' ? '<div><label>Driver share % (optional)</label><input name="share" inputmode="decimal" placeholder="0"></div>' : ''}
   ${t === 'receipt' ? '<div><label>Method</label><select name="method"><option>cash</option><option>card</option><option>bank</option></select></div>' : ''}
   </div><label>Note</label><input name="desc"><button class="p">Save ${t}</button></form></div>`;
@@ -527,37 +528,40 @@ function ledgerView() {
   <table><tbody>${rows || '<tr><td class="muted">No entries.</td></tr>'}</tbody></table></div>`;
 }
 function reportsView() {
-  const t = localDate(), from = repFrom || t.slice(0, 8) + '01', to = repTo || t, cur = S.meta.currency;
+  const { from, to, invalid } = reportBounds(), cur = S.meta.currency;
   const act = S.clients.filter((c) => c.is_active);
-  const p = pl(S.entries, from, to);
+  const p = invalid ? { income: 0, byCat: {}, commission: 0, net: 0 } : pl(S.entries, from, to);
   const exportBar = (doc) => `<div class="toolbar">
   <button class="p" data-act="paper" data-doc="${doc}">A4 paper</button>
   <button data-act="sheet" data-doc="${doc}">Excel sheet</button>
   <button data-act="share" data-doc="${doc}" data-fmt="a4">Share A4</button>
   <button data-act="share" data-doc="${doc}" data-fmt="xlsx">Share Excel</button></div>`;
-  const book = lastSt ? cashbookFrom(lastSt) : null;
-  const stHTML = book ? `${cashbookMarkup({
-    title: book.title,
-    asOf: book.asOf,
-    logoHref: logoHref || './logo.jpg',
-    currency: cur,
-    docNo: lastSt.number,
-    rows: book.rows,
-    summary: book.summary,
-    thanks: 'Thanks for your business',
-  })}
-  <p class="muted">Cash out is a fare and cash in is a receipt. The running balance starts at zero. Export is clean A4 paper or an Excel sheet, with the AST-Logs logo on the file.</p>
-  ${exportBar('statement')}` : '';
   const chosen = act.find((c) => c.id === (repClient || act[0]?.id));
-  const receiptCount = chosen ? S.entries.filter((e) => e.type === 'receipt' && !e.voided_at && e.client_id === chosen.id && e.business_date >= from && e.business_date <= to).length : 0;
+  let stHTML = invalid ? '<p class="err">From must be on or before To.</p>' : '';
+  if (!invalid && chosen) {
+    const st = { ...statement(chosen, S.entries, from, to, ''), name: chosen.name };
+    const book = cashbookFrom(st);
+    stHTML = `${cashbookMarkup({
+      title: book.title,
+      asOf: book.asOf,
+      logoHref: './logo.jpg',
+      currency: cur,
+      rows: book.rows,
+      summary: book.summary,
+      thanks: 'Thanks for your business',
+    })}
+    <p class="muted">Each fare is Cash Out and each payment is Cash In. The running balance is cash in minus cash out, so this client owes ${money(st.closing, cur)} — the same figure as Clients. A4 and Excel use this book and carry the AST-Logs logo.</p>
+    ${exportBar('statement')}`;
+  }
+  const receiptCount = !invalid && chosen ? S.entries.filter((e) => e.type === 'receipt' && !e.voided_at && e.client_id === chosen.id && e.business_date >= from && e.business_date <= to).length : 0;
   const plRows = [['Fares (income)', money(p.income, cur)], ...Object.entries(p.byCat).map(([k, v]) => [`Expense: ${esc(k)}`, money(v, cur)]), ['Driver commission', money(p.commission, cur)], ['<b>Net profit</b>', `<b>${money(p.net, cur)}</b>`]];
   const agRows = act.map((c) => { const a = aging(c, S.entries, to); return [esc(c.name), ...a.map((v) => money(v, cur)), money(a.reduce((s, v) => s + v, 0), cur)]; });
-  return `<div class="card"><h2>Period</h2><div class="row">
+  return `<div class="card"><h2>Period</h2><div class="toolbar"><button type="button" data-act="alldates">All dates</button><button type="button" data-act="thismonth">This month</button></div><div class="row">
   <div><label>From</label><input type="date" id="pf" data-act="period" value="${from}"></div>
   <div><label>To</label><input type="date" id="pt" data-act="period" value="${to}"></div></div></div>
   <div class="card"><h2>Client statement</h2>
   <label>Client</label><select id="stc" data-act="clientpick">${act.map((c) => `<option value="${c.id}" ${c.id === chosen?.id ? 'selected' : ''}>${esc(c.name)}</option>`).join('')}</select>
-  <button class="p" data-act="statement">Generate statement</button>${stHTML}</div>
+  ${chosen ? '' : '<p class="muted">Add a client to build a statement.</p>'}${stHTML}</div>
   <div class="card"><h2>Receipts</h2>
   <p class="muted">${chosen ? `${receiptCount} receipt${receiptCount === 1 ? '' : 's'} for ${esc(chosen.name)} from ${from} to ${to}.` : 'Add a client to issue receipts.'} Each file is either clean A4 paper or an Excel sheet, and carries the AST-Logs logo.</p>
   ${chosen ? exportBar('receipts') : ''}</div>
@@ -603,28 +607,12 @@ const acts = {
     S.entries = voidIn(S.entries, b.dataset.id, new Date().toISOString());
     await save(); ok('Entry voided');
   },
-  statement: async () => {
-    const c = S.clients.find((x) => x.id === $('#stc').value);
-    if (!c) throw new Error('Choose a client');
-    const from = repFrom || localDate().slice(0, 8) + '01', to = repTo || localDate();
-    if (from > to) throw new Error('"From" must be on or before "To"');
-    S.seq += 1;
-    const number = `AST-${to.slice(0, 4)}-${String(S.seq).padStart(6, '0')}`;
-    await save();
-    lastSt = { ...statement(c, S.entries, from, to, number), name: c.name };
-    ok(`Statement ${number} generated`);
-  },
+  thismonth: () => { const t = localDate(); repFrom = `${t.slice(0, 8)}01`; repTo = t; flash = null; render(); },
+  alldates: () => { repFrom = null; repTo = null; flash = null; render(); },
   paper: async (b) => {
     const file = await brandedFile(b.dataset.doc, 'a4');
-    const page = window.open('', '_blank');
-    if (page) {
-      page.document.open();
-      page.document.write(file.data);
-      page.document.close();
-    } else saveBytes(file.name, file.type, file.data);
-    ok(page
-      ? (b.dataset.doc === 'receipts' ? 'Clean A4 receipts are open. Use Print A4 on that page.' : 'Clean A4 statement is open. Use Print A4 on that page.')
-      : 'Clean A4 paper was downloaded. Open it and use Print A4.');
+    showPaper(file.data, file.name);
+    ok(b.dataset.doc === 'receipts' ? 'A4 receipts are open. Use Print.' : 'A4 statement is open. Use Print.');
   },
   sheet: async (b) => {
     const file = await brandedFile(b.dataset.doc, 'xlsx');
@@ -743,12 +731,22 @@ document.addEventListener('click', async (e) => {
 });
 document.addEventListener('change', async (e) => {
   const t = e.target, a = t.dataset.act;
+  if (t.name === 'client' && t.form?.dataset.form === 'entry' && t.form.dataset.type === 'fare') {
+    const fare = t.selectedOptions[0]?.dataset.fare;
+    const amount = t.form.elements.amount;
+    if (amount && fare && Number(fare) > 0) amount.value = fare;
+  }
   if (!a) return;
   bump();
   try {
     if (a === 'filter') { ledgerFilter = t.value; render(); }
-    if (a === 'period') { repFrom = $('#pf').value; repTo = $('#pt').value; lastSt = null; render(); }
-    if (a === 'clientpick') { repClient = t.value; lastSt = null; render(); }
+    if (a === 'period') {
+      repFrom = $('#pf').value;
+      repTo = $('#pt').value;
+      if (repFrom && repTo && repFrom > repTo) throw new Error('"From" must be on or before "To"');
+      render();
+    }
+    if (a === 'clientpick') { repClient = t.value; render(); }
     if (a === 'lockmin') { S.lockMinutes = Number(t.value); await save(); ok('Auto-lock updated'); }
   } catch (err) { fail(err.message); }
 });

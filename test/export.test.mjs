@@ -6,7 +6,7 @@ import { execFileSync } from 'node:child_process';
 import { mkdtempSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { a4Document, excelWorkbook, LOGO_SVG } from '../src/export/documents.mjs';
+import { a4Document, excelWorkbook, cashbookFrom, LOGO_SVG } from '../src/export/documents.mjs';
 
 const logo = new Uint8Array(await readFile(new URL('../logo.jpg', import.meta.url)));
 
@@ -84,6 +84,30 @@ test('Excel sheet embeds the AST-Logs logo and keeps amounts numeric', () => {
   const drawing = execFileSync('unzip', ['-p', file, 'xl/drawings/drawing1.xml'], { encoding: 'utf8' });
   assert.match(drawing, /AST-Logs logo/);
   execFileSync('unzip', ['-t', file], { encoding: 'utf8' });
+});
+
+test('cash book balance matches the client ledger with the sign flipped', () => {
+  const book = cashbookFrom({
+    name: 'Springs 15',
+    from: '2026-10-01',
+    to: '2026-10-30',
+    opening: 10000,
+    lines: [
+      { type: 'fare', business_date: '2026-10-26', amount_minor: 12000, description: 'Home - Office - Home' },
+      { type: 'receipt', business_date: '2026-10-28', amount_minor: 6000, description: '', payment_method: 'cash' },
+    ],
+  });
+  assert.equal(book.asOf, '30-Oct-2026');
+  assert.equal(book.rows[0].notes, 'Opening balance');
+  assert.equal(book.rows[0].cashOut, 100);
+  assert.equal(book.rows[0].balance, -100);
+  assert.equal(book.rows[1].notes, 'Home - Office - Home');
+  assert.equal(book.rows[1].balance, -220);
+  assert.equal(book.rows[2].cashIn, 60);
+  assert.equal(book.rows[2].notes, 'cash');
+  assert.equal(book.rows[2].balance, -160);
+  assert.deepEqual(book.summary, [['Total', 220], ['Received', 60], ['Balance', -160]]);
+  assert.equal(book.closing, -160);
 });
 
 test('cash book statement is the A4 paper layout and paints cash out pink', () => {

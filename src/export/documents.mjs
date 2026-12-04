@@ -228,6 +228,55 @@ function plain(n) {
   return v < 0 ? `-${body}` : body;
 }
 
+const MONTHS = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'];
+function prettyDate(iso) {
+  const m = /^(\d{4})-(\d{2})-(\d{2})$/.exec(iso || '');
+  if (!m) return iso || '';
+  return `${Number(m[3])}-${MONTHS[Number(m[2]) - 1]}-${m[1]}`;
+}
+
+// Running balance is cash in minus cash out, in major units.
+// Final balance equals -(opening + fares - receipts) / 100, the client balance with the sign flipped.
+export function cashbookFrom(st) {
+  let pos = 0;
+  const rows = [];
+  const major = (minor) => Number((Number(minor) / 100).toFixed(2));
+  if (st.opening) {
+    const owed = st.opening > 0;
+    const amt = Math.abs(st.opening);
+    pos = -st.opening;
+    rows.push({
+      date: prettyDate(st.from),
+      notes: 'Opening balance',
+      cashIn: owed ? null : major(amt),
+      cashOut: owed ? major(amt) : null,
+      balance: major(pos),
+    });
+  }
+  for (const e of st.lines || []) {
+    const cashIn = e.type === 'receipt' ? e.amount_minor : 0;
+    const cashOut = e.type === 'fare' ? e.amount_minor : 0;
+    pos += cashIn - cashOut;
+    const written = String(e.description || '').trim();
+    const notes = e.type === 'fare'
+      ? (written || 'Fare')
+      : [written, e.payment_method].filter(Boolean).join(' · ') || 'Payment';
+    rows.push({
+      date: prettyDate(e.business_date),
+      notes,
+      cashIn: cashIn ? major(cashIn) : null,
+      cashOut: cashOut ? major(cashOut) : null,
+      balance: major(pos),
+    });
+  }
+  const totalOutMinor = Math.round(rows.reduce((s, r) => s + (r.cashOut || 0) * 100, 0));
+  const totalInMinor = Math.round(rows.reduce((s, r) => s + (r.cashIn || 0) * 100, 0));
+  const summary = [['Total', major(totalOutMinor)]];
+  if (totalInMinor) summary.push(['Received', major(totalInMinor)]);
+  summary.push(['Balance', major(pos)]);
+  return { rows, summary, asOf: prettyDate(st.to), title: st.name || '', closing: major(pos) };
+}
+
 const CASHBOOK_CSS = `
 .cashbook{color:#111;background:#fff;padding:6mm 0 10mm;font:12pt Calibri,"Segoe UI",Arial,sans-serif}
 .cashbook .mark{display:flex;justify-content:center;margin-top:4mm}
@@ -253,6 +302,7 @@ export function cashbookMarkup(doc) {
     return `<tr><td>${esc(r.date)}</td><td>${esc(r.notes)}</td><td class="num">${esc(plain(r.cashIn))}</td><td class="num${hasOut ? ' out' : ''}">${hasOut ? esc(plain(r.cashOut)) : ''}</td><td class="num">${esc(plain(r.balance))}</td></tr>`;
   }).join('');
   const summary = (doc.summary || []).map(([k, v]) => `<tr><td>${esc(k)}</td><td class="num">${esc(plain(v))}</td></tr>`).join('');
+  const tail = [doc.docNo, doc.currency].filter(Boolean).join(' · ');
   return `<section class="cashbook">
 <div class="mark">${mark(doc.logoHref)}</div>
 <h1>${title}</h1>
@@ -264,7 +314,7 @@ export function cashbookMarkup(doc) {
 <h2>Summary</h2>
 <table class="sum"><tbody>${summary}</tbody></table>
 <p class="thanks">${esc(doc.thanks || 'Thanks for your business')}</p>
-${doc.docNo ? `<p class="docno">${esc(doc.docNo)}${doc.currency ? ` · ${esc(doc.currency)}` : ''}</p>` : ''}
+${tail ? `<p class="docno">${esc(tail)}</p>` : ''}
 </section>`;
 }
 
