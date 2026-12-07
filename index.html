@@ -69,6 +69,7 @@ import { taxiCommissionMinor, createTaxiRevenueEntry, validateTaxiAssignment } f
 import { a4Document, excelWorkbook, cashbookMarkup, cashbookFrom } from './src/export/documents.mjs';
 import { balanceOn, statement as checkedStatement } from './src/domain/ledger.mjs';
 import { validateBooks } from './src/domain/validate.mjs';
+import { createSigningKey, signPayload, verifyBlock, statementPayload, receiptsPayload, sealJson, readSignedBytes } from './src/security/sign.mjs';
 // AST-Logs logo is integrated in this module: header, letterhead, A4 paper, and Excel sheets.
 // ===== Helpers =====
 const $ = (s) => document.querySelector(s);
@@ -78,10 +79,15 @@ const money = (m, cur) => `${(m / 100).toFixed(2)} ${esc(cur)}`;
 const toMinor = (s) => {
   const m = String(s).trim().match(/^(\d+)(?:\.(\d{1,2}))?$/);
   if (!m) throw new Error('Enter an amount such as 12.50');
-  return Number(m[1]) * 100 + Number((m[2] || '').padEnd(2, '0'));
+  const n = Number(m[1]) * 100 + Number((m[2] || '').padEnd(2, '0'));
+  if (!Number.isSafeInteger(n)) throw new Error('Amount is too large');
+  return n;
 };
 const localDate = (d = new Date()) => new Date(d.getTime() - d.getTimezoneOffset() * 6e4).toISOString().slice(0, 10);
 const sumOf = (l) => l.reduce((t, e) => t + e.amount_minor, 0);
+const stamp = (e) => String(e?.created_at || e?.id || '');
+const asc = (a, b) => String(a.business_date || '').localeCompare(String(b.business_date || '')) || stamp(a).localeCompare(stamp(b));
+const desc = (a, b) => String(b.business_date || '').localeCompare(String(a.business_date || '')) || stamp(b).localeCompare(stamp(a));
 const tbl = (cols, rows) => `<table><thead><tr>${cols.map((c) => `<th class="${c.n ? 'n' : ''}">${c.h}</th>`).join('')}</tr></thead><tbody>${rows.map((r) => `<tr>${r.map((v, i) => `<td class="${cols[i].n ? 'n' : ''}">${v}</td>`).join('')}</tr>`).join('')}</tbody></table>`;
 const TABS = [['dashboard', 'Dashboard'], ['taxi', 'Taxi Fleet'], ['clients', 'Clients'], ['ledger', 'Ledger'], ['reports', 'Reports'], ['settings', 'Settings']];
 const CATS = ['fuel', 'maintenance', 'insurance', 'toll', 'parking', 'wash', 'other'];
@@ -100,7 +106,7 @@ function bal(c, E, ok) {
 function statement(c, E, from, to, number) {
   const opening = bal(c, E, (e) => e.business_date < from);
   const lines = E.filter((e) => !e.voided_at && e.client_id === c.id && (e.type === 'fare' || e.type === 'receipt') && e.business_date >= from && e.business_date <= to)
-    .sort((a, b) => a.business_date.localeCompare(b.business_date) || a.created_at.localeCompare(b.created_at));
+    .sort(asc);
   const fares = sumOf(lines.filter((e) => e.type === 'fare'));
   const paid = sumOf(lines.filter((e) => e.type === 'receipt'));
   return { number, from, to, opening, fares, paid, closing: opening + fares - paid, lines };
@@ -118,7 +124,7 @@ function aging(c, E, asOf) {
   const mine = E.filter((e) => e.client_id === c.id && !e.voided_at && e.business_date <= asOf);
   let credit = sumOf(mine.filter((e) => e.type === 'receipt'));
   const owed = c.opening_balance_minor > 0 ? [{ d: null, r: c.opening_balance_minor }] : [];
-  for (const f of mine.filter((e) => e.type === 'fare').sort((a, b) => a.business_date.localeCompare(b.business_date) || a.created_at.localeCompare(b.created_at)))
+  for (const f of mine.filter((e) => e.type === 'fare').sort(asc))
     owed.push({ d: f.business_date, r: f.amount_minor });
   const out = [0, 0, 0, 0, 0];
   for (const it of owed) {
@@ -193,12 +199,22 @@ async function backupDecrypt(pass, b) {
 }
 
 // ===== Storage: only ciphertext is persisted =====
-const idb = () => new Promise((res, rej) => {
-  const r = indexedDB.open('ast-logs', 1);
-  r.onupgradeneeded = () => r.result.createObjectStore('kv');
-  r.onsuccess = () => res(r.result);
-  r.onerror = () => rej(r.error);
-});
+const idb = () => {
+  if (!idb.promise) {
+    idb.promise = new Promise((res, rej) => {
+      const r = indexedDB.open('ast-logs', 1);
+      r.onupgradeneeded = () => { if (!r.result.objectStoreNames.contains('kv')) r.result.createObjectStore('kv'); };
+      r.onsuccess = () => {
+        const db = r.result;
+        db.onclose = () => { idb.promise = null; };
+        db.onversionchange = () => { db.close(); idb.promise = null; };
+        res(db);
+      };
+      r.onerror = () => { idb.promise = null; rej(r.error); };
+    });
+  }
+  return idb.promise;
+};
 async function kvGet(k) {
   const db = await idb();
   return new Promise((res, rej) => { const q = db.transaction('kv').objectStore('kv').get(k); q.onsuccess = () => res(q.result); q.onerror = () => rej(q.error); });
@@ -216,10 +232,16 @@ async function openJSON(sealed) {
   const k = await subtle.importKey('raw', dek, 'AES-GCM', false, ['decrypt']);
   return JSON.parse(dec.decode(await subtle.decrypt({ name: 'AES-GCM', iv: sealed.iv }, k, sealed.ct)));
 }
-const save = async () => {
-  refreshAudit();
-  if (!audit.ok) throw new Error(audit.errors[0].message);
-  await kvSet('data', await sealJSON(S));
+const save = async ({ repair = false } = {}) => {
+  try {
+    refreshAudit();
+    if (!repair && !audit.ok) throw new Error(audit.errors[0]?.message || 'Data check failed.');
+    await kvSet('data', await sealJSON(S));
+    if (S) booksSnap = JSON.parse(JSON.stringify(S));
+  } catch (err) {
+    restoreUndo();
+    throw err;
+  }
 };
 
 // ===== App state =====
@@ -227,6 +249,14 @@ let record = null, dek = null, S = null, pending = null, view = 'dashboard', fla
 let draftType = 'fare', ledgerFilter = 'all', repFrom = null, repTo = null, repClient = null, lastSt = null, idle = 0, hiddenAt = 0, taxiEdit = null, clientEdit = null;
 let logoBytes = null, logoHref = '';
 let audit = { ok: true, errors: [], warnings: [] };
+let booksSnap = null, fileSeal = null, verifyText = '', verifyOk = false, busy = false;
+function armUndo() { if (S) booksSnap = JSON.parse(JSON.stringify(S)); }
+function restoreUndo() {
+  if (!booksSnap) return;
+  S = booksSnap;
+  booksSnap = null;
+  try { refreshAudit(); } catch { audit = { ok: false, errors: [{ level: 'error', code: 'audit', message: 'Data check could not finish.' }], warnings: [] }; }
+}
 function crossCheckBooks() {
   const drift = [];
   const asOf = '9999-12-31';
@@ -304,7 +334,7 @@ function activeClient() {
 function receiptList(client, from, to) {
   return S.entries
     .filter((e) => e.type === 'receipt' && !e.voided_at && e.client_id === client.id && e.business_date >= from && e.business_date <= to)
-    .sort((a, b) => a.business_date.localeCompare(b.business_date) || a.created_at.localeCompare(b.created_at));
+    .sort(asc);
 }
 const slipNo = (e) => `RCT-${e.business_date.split('-').join('')}-${e.id.slice(0, 4).toUpperCase()}`;
 function statementPaper() {
@@ -320,6 +350,8 @@ function statementPaper() {
     rows: book.rows,
     summary: book.summary,
     thanks: 'Thanks for your business',
+    sealJson: fileSeal?.json,
+    sealFingerprint: fileSeal?.fingerprint,
   });
 }
 function statementBook() {
@@ -346,6 +378,7 @@ function statementBook() {
       [],
       ['Thanks for your business'],
       [lastSt.number, S.meta.currency],
+      ...(fileSeal ? [['Digital signature', fileSeal.fingerprint], ['ASTSIG1:' + fileSeal.json]] : []),
     ],
   }], logoBytes);
 }
@@ -368,6 +401,8 @@ function receiptsPaper() {
       amount: e.amount_minor / 100,
       note: e.description || '',
     })),
+    sealJson: fileSeal?.json,
+    sealFingerprint: fileSeal?.fingerprint,
   });
 }
 function receiptsBook() {
@@ -387,6 +422,7 @@ function receiptsBook() {
       [],
       ['Receipt', 'Date', 'Received from', 'Method', 'Note', 'Amount'],
       ...list.map((e) => [slipNo(e), e.business_date, c.name, e.payment_method || '', e.description || '', e.amount_minor / 100]),
+      ...(fileSeal ? [[], ['Digital signature', fileSeal.fingerprint], ['ASTSIG1:' + fileSeal.json]] : []),
     ],
   }], logoBytes);
 }
@@ -419,35 +455,79 @@ function saveBytes(name, type, data) {
   setTimeout(() => URL.revokeObjectURL(url), 4000);
   return blob;
 }
+async function ensureSigningKey() {
+  if (S.signing?.privateJwk?.d && S.signing?.publicJwk?.x && S.signing?.fingerprint) return;
+  const key = await createSigningKey();
+  S.signing = key;
+  await save();
+}
+function statementSealPayload() {
+  const book = cashbookFrom(lastSt);
+  return statementPayload({
+    business: S.meta.business,
+    currency: S.meta.currency,
+    number: lastSt.number,
+    client: book.title,
+    from: lastSt.from,
+    to: lastSt.to,
+    rows: book.rows,
+    summary: book.summary,
+  });
+}
+function receiptsSealPayload() {
+  const c = activeClient();
+  const { from, to, invalid } = reportBounds();
+  if (invalid) throw new Error('"From" must be on or before "To"');
+  const list = receiptList(c, from, to);
+  if (!list.length) throw new Error('No receipts in this period');
+  return receiptsPayload({
+    business: S.meta.business,
+    currency: S.meta.currency,
+    client: c.name,
+    from,
+    to,
+    slips: list.map((e) => ({ number: slipNo(e), date: e.business_date, method: e.payment_method || '', amount: e.amount_minor / 100, note: e.description || '' })),
+  });
+}
+async function signCurrent(kind) {
+  const payload = kind === 'statement' ? statementSealPayload() : receiptsSealPayload();
+  const signature = await signPayload(S.signing.privateJwk, payload);
+  const block = { v: 1, payload, signature, publicJwk: S.signing.publicJwk, fingerprint: S.signing.fingerprint };
+  return { json: sealJson(block), fingerprint: block.fingerprint };
+}
 async function brandedFile(doc, fmt) {
+  if (doc !== 'statement' && doc !== 'receipts') throw new Error('Unknown export');
   await ensureLogo();
+  await ensureSigningKey();
   if (doc === 'statement') lastSt = await stampedStatement();
+  fileSeal = await signCurrent(doc);
   const htmlType = 'text/html;charset=utf-8';
   const sheetType = 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet';
   if (doc === 'statement' && fmt === 'a4') return { name: `${fileSafe(lastSt?.number || 'statement')}.html`, type: htmlType, data: statementPaper() };
   if (doc === 'statement' && fmt === 'xlsx') return { name: `${fileSafe(lastSt?.number || 'statement')}.xlsx`, type: sheetType, data: statementBook() };
-  if (doc === 'receipts' && fmt === 'a4') {
-    const c = activeClient();
-    const { from } = reportBounds();
-    return { name: `${fileSafe(`receipts-${c.name}-${from}`)}.html`, type: htmlType, data: receiptsPaper() };
-  }
-  if (doc === 'receipts' && fmt === 'xlsx') {
-    const c = activeClient();
-    const { from } = reportBounds();
-    return { name: `${fileSafe(`receipts-${c.name}-${from}`)}.xlsx`, type: sheetType, data: receiptsBook() };
-  }
-  throw new Error('Unknown export');
+  const c = activeClient();
+  const { from } = reportBounds();
+  if (fmt === 'a4') return { name: `${fileSafe(`receipts-${c.name}-${from}`)}.html`, type: htmlType, data: receiptsPaper() };
+  return { name: `${fileSafe(`receipts-${c.name}-${from}`)}.xlsx`, type: sheetType, data: receiptsBook() };
 }
 
 const ok = (m) => { flash = { m, ok: true }; render(); };
 const fail = (m) => { flash = { m, ok: false }; render(); };
 function bump() { clearTimeout(idle); if (S) idle = setTimeout(lock, (S.lockMinutes || 10) * 6e4); }
 function lock() {
+  document.getElementById('paper-view')?.remove();
   if (dek) dek.fill(0);
-  dek = null; S = null; pending = null; newCodeText = null; flash = null; view = 'dashboard';
+  dek = null; S = null; booksSnap = null; fileSeal = null; pending = null; newCodeText = null; verifyText = ''; flash = null; view = 'dashboard';
   clearTimeout(idle); render();
 }
-async function openApp() { S = await openJSON(await kvGet('data')); S.vehicles ||= []; S.drivers ||= []; if (!TABS.some(([v]) => v === view) && view !== 'entry') view = 'dashboard'; refreshAudit(); flash = null; bump(); render(); }
+async function openApp() {
+  const sealed = await kvGet('data');
+  if (!sealed) throw new Error('The encrypted books are missing on this device.');
+  S = await openJSON(sealed);
+  S.vehicles ||= []; S.drivers ||= []; S.clients ||= []; S.entries ||= [];
+  if (!TABS.some(([v]) => v === view) && view !== 'entry') view = 'dashboard';
+  refreshAudit(); flash = null; bump(); render();
+}
 
 // ===== Views =====
 function setupView() {
@@ -511,16 +591,17 @@ function taxiView() {
   const taxiRows = S.entries.filter(e => e.type === 'fare' && e.taxi_trip && !e.voided_at);
   const todayRows = taxiRows.filter(e => e.business_date === today);
   const sum = rows => rows.reduce((n, e) => n + e.amount_minor, 0);
-  const revenue = sum(todayRows), commissions = sum(S.entries.filter(e => e.type === 'commission' && e.taxi_trip && e.business_date === today && !e.voided_at));
+  const revenue = sum(todayRows);
+  const commissions = S.entries.filter((e) => e.type === 'commission' && !e.voided_at && e.business_date === today && todayRows.some((f) => f.id === e.fare_id)).reduce((n, e) => n + e.amount_minor, 0);
   const assigned = S.vehicles.filter(v => v.driver_id && S.drivers.some(d => d.id === v.driver_id && d.active)).length;
   const driverOptions = `<option value="">Unassigned</option>` + S.drivers.filter(d => d.active).map(d => `<option value="${d.id}">${esc(d.name)}</option>`).join('');
   const vehicleOptions = `<option value="">Select vehicle</option>` + S.vehicles.filter(v => v.active).map(v => `<option value="${v.id}">${esc(v.plate)} · ${esc(v.model)}</option>`).join('');
   const driverName = id => S.drivers.find(d => d.id === id)?.name || '—';
   const vehicleName = id => S.vehicles.find(v => v.id === id)?.plate || '—';
-  const tripsTable = taxiRows.slice().sort((a,b)=>b.business_date.localeCompare(a.business_date)||b.created_at.localeCompare(a.created_at)).slice(0,100).map(e=>[e.business_date,esc(vehicleName(e.vehicle_id)),esc(driverName(e.driver_id)),esc(e.description||'Daily revenue'),money(e.amount_minor,cur),money(e.driver_share_minor||0,cur)]);
+  const tripsTable = taxiRows.slice().sort(desc).slice(0,100).map(e=>[e.business_date,esc(vehicleName(e.vehicle_id)),esc(driverName(e.driver_id)),esc(e.description||'Daily revenue'),money(e.amount_minor,cur),money(e.driver_share_minor||0,cur)]);
   const monthStart=today.slice(0,7)+'-01', monthTaxi=taxiRows.filter(e=>e.business_date>=monthStart&&e.business_date<=today);
   const monthlyDriverRows=S.drivers.map(d=>{const entries=monthTaxi.filter(e=>e.driver_id===d.id),gross=sum(entries),share=sum(entries.map(e=>({amount_minor:e.driver_share_minor||0}))),trips=entries.reduce((n,e)=>n+(e.trip_count||1),0),km=entries.reduce((n,e)=>n+(e.distance_km||0),0);return [esc(d.name),money(gross,cur),money(share,cur),money(gross-share,cur),trips,km.toFixed(1)];}).filter(r=>Number(r[1].replace(/[^0-9.]/g,''))>0);
-  const vehicleMonthRows=S.vehicles.map(v=>{const rows=monthTaxi.filter(e=>e.vehicle_id===v.id),gross=sum(rows),share=sum(rows.map(e=>({amount_minor:e.driver_share_minor||0}))),expenses=sum(S.entries.filter(e=>e.type==='expense'&&e.vehicle_id===v.id&&!e.voided_at&&e.business_date>=monthStart&&e.business_date<=today)),distance=rows.reduce((n,e)=>n+(e.distance_km||0),0);return [esc(v.plate),esc(v.model),money(gross,cur),money(share,cur),money(expenses,cur),money(gross-share-expenses,cur),distance.toFixed(1)];}).filter(r=>r[2]!==money(0,cur));
+  const vehicleMonthRows=S.vehicles.map(v=>{const rows=monthTaxi.filter(e=>e.vehicle_id===v.id),gross=sum(rows),share=sum(rows.map(e=>({amount_minor:e.driver_share_minor||0}))),expenses=sum(S.entries.filter(e=>e.type==='expense'&&e.vehicle_id===v.id&&!e.voided_at&&e.business_date>=monthStart&&e.business_date<=today)),distance=rows.reduce((n,e)=>n+(e.distance_km||0),0);return [esc(v.plate),esc(v.model),money(gross,cur),money(share,cur),money(expenses,cur),money(gross-share-expenses,cur),distance.toFixed(1)];}).filter(r=>r[2]!==money(0,cur)||r[4]!==money(0,cur));
   return `<div class="hero"><h2>Taxi Fleet Operations</h2><p class="muted">Fleet, driver, daily revenue and settlement workspace.</p><div class="toolbar"><span class="pill">${S.vehicles.length} vehicles</span><span class="pill">${S.drivers.filter(d=>d.active).length} active drivers</span></div></div>
   <div class="stats"><div class="card"><div class="muted">Revenue today</div><div class="big">${money(revenue,cur)}</div></div><div class="card"><div class="muted">Driver share today</div><div class="big">${money(commissions,cur)}</div></div><div class="card"><div class="muted">Fleet share today</div><div class="big">${money(revenue-commissions,cur)}</div></div><div class="card"><div class="muted">Vehicles assigned</div><div class="big">${assigned} / ${S.vehicles.length}</div></div></div>
   <div class="card"><h2>Record taxi revenue</h2><p class="muted">Individual trip or daily total. Driver share is automatically calculated and posted as commission.</p><form data-form="taxi"><div class="row"><div><label>Vehicle</label><select name="vehicle" required>${vehicleOptions}</select></div><div><label>Driver</label><select name="driver" required>${driverOptions}</select></div><div><label>Business date</label><input type="date" name="date" value="${today}" required></div><div><label>Revenue (${esc(cur)})</label><input name="amount" inputmode="decimal" placeholder="0.00" required></div><div><label>Driver share (%)</label><input name="share" inputmode="decimal" value="50" required></div><div><label>Trip count</label><input name="trips" type="number" min="1" value="1" required></div><div><label>Distance (km, optional)</label><input name="distance" type="number" min="0" step="0.1"></div></div><label>Notes / shift details</label><input name="desc" placeholder="Route, shift, trip summary…"><button class="p">Save taxi revenue</button></form></div>
@@ -556,12 +637,12 @@ function clientsView() {
 function ledgerView() {
   const cur = S.meta.currency, name = (id) => S.clients.find((c) => c.id === id)?.name || '';
   const rows = S.entries.filter((e) => ledgerFilter === 'all' || e.type === ledgerFilter)
-    .sort((a, b) => b.business_date.localeCompare(a.business_date) || b.created_at.localeCompare(a.created_at)).slice(0, 300)
+    .sort(desc).slice(0, 300)
     .map((e) => `<tr class="${e.voided_at ? 'voided' : ''}"><td>${e.business_date}</td><td>${e.type}</td><td>${esc(name(e.client_id) || e.category || '')}</td><td>${esc(e.description || '')}</td><td class="n">${money(e.amount_minor, cur)}</td><td>${e.voided_at ? '<span class="muted">voided</span>' : `<button class="d" data-act="void" data-id="${e.id}">Void</button>`}</td></tr>`).join('');
   return `<div class="card"><h2>Ledger</h2>
   <label>Show</label><select data-act="filter" style="max-width:220px">${['all', 'fare', 'receipt', 'expense', 'commission'].map((x) => `<option value="${x}" ${x === ledgerFilter ? 'selected' : ''}>${x}</option>`).join('')}</select>
   <p class="muted">Most recent 300 entries. Voiding keeps the row for audit but removes it from all totals.</p>
-  <table><tbody>${rows || '<tr><td class="muted">No entries.</td></tr>'}</tbody></table></div>`;
+  <table><thead><tr><th>Date</th><th>Type</th><th>Client / category</th><th>Note</th><th class="n">Amount</th><th></th></tr></thead><tbody>${rows || '<tr><td class="muted" colspan="6">No entries.</td></tr>'}</tbody></table></div>`;
 }
 function reportsView() {
   const { from, to, invalid } = reportBounds(), cur = S.meta.currency;
@@ -586,7 +667,7 @@ function reportsView() {
       summary: book.summary,
       thanks: 'Thanks for your business',
     })}
-    <p class="muted">Each fare is Cash Out and each payment is Cash In. The running balance is cash in minus cash out, so this client owes ${money(st.closing, cur)} — the same figure as Clients. A4 and Excel use this book and carry the AST-Logs logo.</p>
+    <p class="muted">Each fare is Cash Out and each payment is Cash In. The running balance is cash in minus cash out, so ${st.closing < 0 ? `this client has a credit of ${money(-st.closing, cur)}` : `this client owes ${money(st.closing, cur)}`} — the same figure as Clients. A4 and Excel use this book, carry the AST-Logs logo, and are digitally signed.</p>
     ${exportBar('statement')}`;
   }
   const receiptCount = !invalid && chosen ? S.entries.filter((e) => e.type === 'receipt' && !e.voided_at && e.client_id === chosen.id && e.business_date >= from && e.business_date <= to).length : 0;
@@ -599,7 +680,7 @@ function reportsView() {
   <label>Client</label><select id="stc" data-act="clientpick">${act.map((c) => `<option value="${c.id}" ${c.id === chosen?.id ? 'selected' : ''}>${esc(c.name)}</option>`).join('')}</select>
   ${chosen ? '' : '<p class="muted">Add a client to build a statement.</p>'}${stHTML}</div>
   <div class="card"><h2>Receipts</h2>
-  <p class="muted">${chosen ? `${receiptCount} receipt${receiptCount === 1 ? '' : 's'} for ${esc(chosen.name)} from ${from} to ${to}.` : 'Add a client to issue receipts.'} Each file is either clean A4 paper or an Excel sheet, and carries the AST-Logs logo.</p>
+  <p class="muted">${chosen ? `${receiptCount} receipt${receiptCount === 1 ? '' : 's'} for ${esc(chosen.name)} from ${from} to ${to}.` : 'Add a client to issue receipts.'} Each file is either clean A4 paper or an Excel sheet, carries the AST-Logs logo, and is digitally signed.</p>
   ${chosen ? exportBar('receipts') : ''}</div>
   <div class="card"><h2>Profit and loss</h2>${tbl([{ h: 'Item' }, { h: 'Amount', n: 1 }], plRows)}</div>
   <div class="card"><h2>Receivables aging (as of ${to})</h2>${act.length ? tbl([{ h: 'Client' }, ...BUCKETS.map((h) => ({ h, n: 1 })), { h: 'Total', n: 1 }], agRows) : '<p class="muted">No active clients.</p>'}</div>`;
@@ -615,7 +696,11 @@ function settingsView() {
   <label><input type="checkbox" required style="width:auto"> I understand current data will be replaced</label><button class="p">Restore</button></form></div>
   <div class="card"><h2>Recovery code</h2><form data-form="rotate"><label>Passphrase</label><input name="pass" type="password" required><button class="p">Generate new recovery code</button></form>
   ${newCodeText ? `<p class="big" style="word-break:break-all">${esc(newCodeText)}</p><p class="muted">The previous code no longer works. Store this one now.</p>` : ''}</div>
-  <div class="card"><h2>Data check</h2><p class="muted">Runs on unlock and before every save. A failed check is not written into the encrypted books.</p>${auditList()}<button type="button" data-act="audit">Run data check</button></div>
+  <div class="card"><h2>Data check</h2><p class="muted">Runs on unlock and before every save. A failed check is not written into the encrypted books. A rejected edit is discarded, so the open books stay on the last good copy. Voiding still saves, so a bad row can be removed.</p>${auditList()}<button type="button" data-act="audit">Run data check</button></div>
+  <div class="card"><h2>Digital signature</h2><p class="muted">Statement and receipt files are signed with this vault's key. Verification checks the file against this device. The AST-Logs logo stays on the file.</p>
+  <p>Fingerprint <b>${esc(S.signing?.fingerprint || 'Created on the first export')}</b></p>
+  <form data-form="verify"><input type="file" name="file" accept=".html,.xlsx,text/html,application/vnd.openxmlformats-officedocument.spreadsheetml.sheet" required style="margin-top:8px"><button class="p">Verify file</button></form>
+  ${verifyText ? `<p class="${verifyOk ? 'ok' : 'err'}">${esc(verifyText)}</p>` : ''}</div>
   <div class="card"><button class="d" data-act="lock">Lock now</button></div>`;
 }
 
@@ -641,8 +726,16 @@ const acts = {
   toggle: async (b) => { const c = S.clients.find((x) => x.id === b.dataset.id); c.is_active = !c.is_active; await save(); ok(c.is_active ? 'Client reactivated' : 'Client deactivated'); },
   void: async (b) => {
     if (!confirm('Void this entry? It stays in the ledger for audit but is removed from all totals.')) return;
-    S.entries = voidIn(S.entries, b.dataset.id, new Date().toISOString());
-    await save(); ok('Entry voided');
+    const at = new Date().toISOString();
+    const target = S.entries.find((e) => e.id === b.dataset.id);
+    if (!target || target.voided_at) return;
+    if (target.type === 'fare' && target.taxi_trip && Number(target.distance_km) > 0) {
+      const v = (S.vehicles || []).find((x) => x.id === target.vehicle_id);
+      if (v) v.odometer = Math.max(0, Math.round(((Number(v.odometer) || 0) - Number(target.distance_km)) * 1000) / 1000);
+    }
+    S.entries = voidIn(S.entries, b.dataset.id, at);
+    await save({ repair: true });
+    ok('Entry voided');
   },
   thismonth: () => { const t = localDate(); repFrom = `${t.slice(0, 8)}01`; repTo = t; flash = null; render(); },
   alldates: () => { repFrom = null; repTo = null; flash = null; render(); },
@@ -680,10 +773,10 @@ const acts = {
   'edit-driver': (b) => { taxiEdit={kind:'driver',id:b.dataset.id}; view='taxi'; render(); },
   'edit-cancel': () => { taxiEdit=null; render(); },
   'veh-toggle': async (b) => { const v=S.vehicles.find(x=>x.id===b.dataset.id); if(v) { v.active=!v.active; await save(); ok(v.active?'Vehicle activated':'Vehicle deactivated'); } },
-  'veh-delete': async (b) => { const v=S.vehicles.find(x=>x.id===b.dataset.id); if(!v) return; if(S.entries.some(e=>e.vehicle_id===v.id && !e.voided_at)) throw new Error('Vehicle has linked taxi records; deactivate instead.'); if(confirm('Remove this vehicle?')) { S.vehicles=S.vehicles.filter(x=>x.id!==v.id); await save(); ok('Vehicle removed'); } },
+  'veh-delete': async (b) => { const v=S.vehicles.find(x=>x.id===b.dataset.id); if(!v) return; if(S.entries.some(e=>e.vehicle_id===v.id)) throw new Error('Vehicle has linked taxi records; deactivate instead.'); if(confirm('Remove this vehicle?')) { S.vehicles=S.vehicles.filter(x=>x.id!==v.id); await save(); ok('Vehicle removed'); } },
   'driver-toggle': async (b) => { const d=S.drivers.find(x=>x.id===b.dataset.id); if(d) { d.active=!d.active; await save(); ok(d.active?'Driver activated':'Driver deactivated'); } },
-  'driver-delete': async (b) => { const d=S.drivers.find(x=>x.id===b.dataset.id); if(!d) return; if(S.entries.some(e=>e.driver_id===d.id && !e.voided_at)) throw new Error('Driver has linked taxi records; deactivate instead.'); if(confirm('Remove this driver?')) { S.drivers=S.drivers.filter(x=>x.id!==d.id); S.vehicles.forEach(v=>{if(v.driver_id===d.id)v.driver_id='';}); await save(); ok('Driver removed'); } },
-  'taxi-csv': () => { const rows=[['Date','Vehicle','Driver','Gross','Driver share','Fleet share','Trip count','Distance km','Notes'],...S.entries.filter(e=>e.taxi_trip&&!e.voided_at).map(e=>[e.business_date,S.vehicles.find(v=>v.id===e.vehicle_id)?.plate||'',S.drivers.find(d=>d.id===e.driver_id)?.name||'',(e.amount_minor/100).toFixed(2),(e.driver_share_minor/100).toFixed(2),((e.amount_minor-e.driver_share_minor)/100).toFixed(2),e.trip_count||1,e.distance_km||'',e.description||''])]; const csv=rows.map(r=>r.map(v=>`"${String(v).replace(/"/g,'""')}"`).join(',')).join('\r\n'); const url=URL.createObjectURL(new Blob(['\ufeff'+csv],{type:'text/csv'})); Object.assign(document.createElement('a'),{href:url,download:`ast-logs-taxi-${localDate()}.csv`}).click(); setTimeout(()=>URL.revokeObjectURL(url),2000); },
+  'driver-delete': async (b) => { const d=S.drivers.find(x=>x.id===b.dataset.id); if(!d) return; if(S.entries.some(e=>e.driver_id===d.id)) throw new Error('Driver has linked taxi records; deactivate instead.'); if(confirm('Remove this driver?')) { S.drivers=S.drivers.filter(x=>x.id!==d.id); S.vehicles.forEach(v=>{if(v.driver_id===d.id)v.driver_id='';}); await save(); ok('Driver removed'); } },
+  'taxi-csv': () => { const rows=[['Date','Vehicle','Driver','Gross','Driver share','Fleet share','Trip count','Distance km','Notes'],...S.entries.filter(e=>e.type==='fare'&&e.taxi_trip&&!e.voided_at).map(e=>[e.business_date,S.vehicles.find(v=>v.id===e.vehicle_id)?.plate||'',S.drivers.find(d=>d.id===e.driver_id)?.name||'',(e.amount_minor/100).toFixed(2),(e.driver_share_minor/100).toFixed(2),((e.amount_minor-(e.driver_share_minor||0))/100).toFixed(2),e.trip_count||1,e.distance_km||'',e.description||''])]; const csv=rows.map(r=>r.map(v=>`"${String(v).replace(/"/g,'""')}"`).join(',')).join('\r\n'); const url=URL.createObjectURL(new Blob(['\ufeff'+csv],{type:'text/csv'})); Object.assign(document.createElement('a'),{href:url,download:`ast-logs-taxi-${localDate()}.csv`}).click(); setTimeout(()=>URL.revokeObjectURL(url),2000); },
   lock: () => lock(),
 };
 
@@ -744,7 +837,12 @@ async function onBackup(d) {
 async function onRestore(d) {
   const file = d.get('file');
   if (!file || !file.size) throw new Error('Choose a .astlogs file');
-  const obj = JSON.parse(dec.decode(await backupDecrypt(d.get('pass'), new Uint8Array(await file.arrayBuffer()))));
+  let obj;
+  try { obj = JSON.parse(dec.decode(await backupDecrypt(d.get('pass'), new Uint8Array(await file.arrayBuffer())))); }
+  catch (err) {
+    if (err && /backup|passphrase|AST-Logs/i.test(err.message || '')) throw err;
+    throw new Error('Backup content is not valid');
+  }
   if (!obj || !Array.isArray(obj.clients) || !Array.isArray(obj.entries) || !obj.meta) throw new Error('Backup content is not valid');
   const restored = { ...obj, vehicles: obj.vehicles || [], drivers: obj.drivers || [], lockMinutes: obj.lockMinutes || 10, seq: obj.seq || 0 };
   const report = validateBooks(restored, { today: localDate() });
@@ -763,12 +861,42 @@ async function onRotate(d) {
   ok('New recovery code generated. Store it now; the old one no longer works.');
 }
 
+function describePayload(p) {
+  if (!p) return '';
+  if (p.kind === 'statement') {
+    const bal = (p.summary || []).find((row) => row[0] === 'Balance');
+    return `${p.client || 'Statement'} ${p.number || ''} · balance ${bal ? bal[1] : '—'} ${p.currency || ''}`.trim();
+  }
+  if (p.kind === 'receipts') {
+    const n = (p.slips || []).length;
+    const total = (p.slips || []).reduce((s, x) => s + Number(x.amount || 0), 0);
+    return `${n} receipt${n === 1 ? '' : 's'} · ${total.toFixed(2)} ${p.currency || ''}`.trim();
+  }
+  return 'Signed file';
+}
+async function onVerify(d) {
+  const file = d.get('file');
+  if (!file || !file.size) throw new Error('Choose a statement or receipt file');
+  const block = readSignedBytes(new Uint8Array(await file.arrayBuffer()));
+  const result = await verifyBlock(block, S.signing?.fingerprint || '');
+  verifyOk = result.ok;
+  const detail = describePayload(result.payload);
+  verifyText = detail ? `${result.message} ${detail}` : result.message;
+  if (!result.ok) throw new Error(verifyText);
+  ok(verifyText);
+}
+
 // ===== Event wiring =====
 document.addEventListener('click', async (e) => {
   const b = e.target.closest('[data-act]');
   if (!b || !acts[b.dataset.act]) return;
+  if (busy) return;
   bump();
-  try { await acts[b.dataset.act](b); } catch (err) { fail(err.message); }
+  busy = true;
+  armUndo();
+  try { await acts[b.dataset.act](b); }
+  catch (err) { restoreUndo(); fail(err.message || 'Something went wrong.'); }
+  finally { busy = false; booksSnap = null; }
 });
 document.addEventListener('change', async (e) => {
   const t = e.target, a = t.dataset.act;
@@ -778,7 +906,10 @@ document.addEventListener('change', async (e) => {
     if (amount && fare && Number(fare) > 0) amount.value = fare;
   }
   if (!a) return;
+  if (busy) return;
   bump();
+  busy = true;
+  armUndo();
   try {
     if (a === 'filter') { ledgerFilter = t.value; render(); }
     if (a === 'period') {
@@ -789,12 +920,16 @@ document.addEventListener('change', async (e) => {
     }
     if (a === 'clientpick') { repClient = t.value; render(); }
     if (a === 'lockmin') { S.lockMinutes = Number(t.value); await save(); ok('Auto-lock updated'); }
-  } catch (err) { fail(err.message); }
+  } catch (err) { restoreUndo(); fail(err.message || 'Something went wrong.'); }
+  finally { busy = false; booksSnap = null; }
 });
 document.addEventListener('submit', async (e) => {
   e.preventDefault();
+  if (busy) return;
   const f = e.target, kind = f.dataset.form, d = new FormData(f);
   bump();
+  busy = true;
+  armUndo();
   try {
     if (kind === 'setup') await onSetup(d);
     else if (kind === 'ack') await onAck();
@@ -808,14 +943,15 @@ document.addEventListener('submit', async (e) => {
     else if (kind === 'taxi-edit-driver') { const driver=S.drivers.find(x=>x.id===f.dataset.id); if(!driver) throw new Error('Driver record unavailable.'); const name=String(d.get('name')).trim(); if(S.drivers.some(x=>x.id!==driver.id&&x.name.toLowerCase()===name.toLowerCase())) throw new Error('Another driver already has this name.'); driver.name=name; driver.phone=String(d.get('phone')||'').trim(); driver.ref=String(d.get('ref')||'').trim(); taxiEdit=null; await save(); ok('Driver profile updated'); }
     else if (kind === 'assign') { const vehicle=S.vehicles.find(v=>v.id===f.dataset.vehicle); if(!vehicle) throw new Error('Vehicle not found.'); const driverId=d.get('driver')||''; if(driverId) validateTaxiAssignment(S.vehicles,vehicle.id,driverId); vehicle.driver_id=driverId; await save(); ok('Driver assignment updated'); }
     else if (kind === 'driver') { const name=String(d.get('name')).trim(); if(S.drivers.some(x=>x.name.toLowerCase()===name.toLowerCase())) throw new Error('Driver already exists.'); S.drivers.push({id:crypto.randomUUID(),name,phone:String(d.get('phone')||'').trim(),ref:String(d.get('ref')||'').trim(),active:true,created_at:new Date().toISOString()}); await save(); ok('Driver added'); }
-    else if (kind === 'taxi-expense') { const amt=toMinor(d.get('amount')); if(amt<=0) throw new Error('Expense amount must be greater than zero.'); const vehicleId=d.get('vehicle')||null; const vehicle=vehicleId?S.vehicles.find(v=>v.id===vehicleId&&v.active):null; if(vehicleId&&!vehicle) throw new Error('Selected vehicle is unavailable.'); S.entries.push({id:crypto.randomUUID(),type:'expense',taxi_expense:true,vehicle_id:vehicleId,business_date:d.get('date'),amount_minor:amt,category:d.get('category'),description:String(d.get('desc')||'').trim(),created_at:new Date().toISOString(),voided_at:null}); await save(); ok('Vehicle expense recorded'); }
-    else if (kind === 'taxi') { const amt=toMinor(d.get('amount')), share=Number(d.get('share')); if(amt<=0) throw new Error('Revenue must be greater than zero.'); if(!Number.isFinite(share)||share<0||share>100) throw new Error('Driver share must be 0–100%.'); const vehicle=S.vehicles.find(v=>v.id===d.get('vehicle')&&v.active), driver=S.drivers.find(x=>x.id===d.get('driver')&&x.active); if(!vehicle||!driver) throw new Error('Select an active vehicle and driver.'); if(vehicle.driver_id&&vehicle.driver_id!==driver.id) throw new Error('Vehicle assigned to a different driver.'); if(S.vehicles.some(v=>v.active&&v.id!==vehicle.id&&v.driver_id===driver.id)) throw new Error('Driver assigned to another active vehicle.'); const now=new Date().toISOString(), com=taxiCommissionMinor(amt,share), e=createTaxiRevenueEntry({id:crypto.randomUUID(),vehicleId:vehicle.id,driverId:driver.id,date:d.get('date'),grossMinor:amt,sharePercent:share,tripCount:Math.max(1,Number(d.get('trips'))||1),distanceKm:Number(d.get('distance'))||0,description:d.get('desc')||'',createdAt:now}); S.entries.push(e); if(com) S.entries.push({id:crypto.randomUUID(),type:'commission',taxi_trip:true,fare_id:e.id,vehicle_id:vehicle.id,driver_id:driver.id,business_date:e.business_date,amount_minor:com,category:'driver_commission',description:'Taxi driver share',created_at:now,voided_at:null}); if(!vehicle.driver_id) vehicle.driver_id=driver.id; if(e.distance_km>0) vehicle.odometer=(Number(vehicle.odometer)||0)+e.distance_km; await save(); ok(`Taxi revenue saved: ${money(amt,S.meta.currency)} · Driver share ${money(com,S.meta.currency)}`); }
-
+    else if (kind === 'taxi-expense') { const amt=toMinor(d.get('amount')); if(amt<=0) throw new Error('Expense amount must be greater than zero.'); const vehicleId=d.get('vehicle')||''; const vehicle=S.vehicles.find(v=>v.id===vehicleId&&v.active); if(!vehicle) throw new Error('Choose an active vehicle.'); S.entries.push({id:crypto.randomUUID(),type:'expense',taxi_expense:true,vehicle_id:vehicle.id,business_date:d.get('date'),amount_minor:amt,category:d.get('category'),description:String(d.get('desc')||'').trim(),created_at:new Date().toISOString(),voided_at:null}); await save(); ok('Vehicle expense recorded'); }
+    else if (kind === 'taxi') { const amt=toMinor(d.get('amount')), share=Number(d.get('share')), trips=Number(d.get('trips')); if(amt<=0) throw new Error('Revenue must be greater than zero.'); if(!Number.isFinite(share)||share<0||share>100) throw new Error('Driver share must be 0–100%.'); if(!Number.isInteger(trips)||trips<1) throw new Error('Trip count must be a whole number of at least 1.'); const vehicle=S.vehicles.find(v=>v.id===d.get('vehicle')&&v.active), driver=S.drivers.find(x=>x.id===d.get('driver')&&x.active); if(!vehicle||!driver) throw new Error('Select an active vehicle and driver.'); if(vehicle.driver_id&&vehicle.driver_id!==driver.id) throw new Error('Vehicle assigned to a different driver.'); if(S.vehicles.some(v=>v.active&&v.id!==vehicle.id&&v.driver_id===driver.id)) throw new Error('Driver assigned to another active vehicle.'); const now=new Date().toISOString(), com=taxiCommissionMinor(amt,share), e=createTaxiRevenueEntry({id:crypto.randomUUID(),vehicleId:vehicle.id,driverId:driver.id,date:d.get('date'),grossMinor:amt,sharePercent:share,tripCount:trips,distanceKm:Number(d.get('distance'))||0,description:d.get('desc')||'',createdAt:now}); S.entries.push(e); if(com) S.entries.push({id:crypto.randomUUID(),type:'commission',taxi_trip:true,fare_id:e.id,vehicle_id:vehicle.id,driver_id:driver.id,business_date:e.business_date,amount_minor:com,category:'driver_commission',description:'Taxi driver share',created_at:now,voided_at:null}); if(!vehicle.driver_id) vehicle.driver_id=driver.id; if(e.distance_km>0) vehicle.odometer=(Number(vehicle.odometer)||0)+e.distance_km; await save(); ok(`Taxi revenue saved: ${money(amt,S.meta.currency)} · Driver share ${money(com,S.meta.currency)}`); }
+    else if (kind === 'verify') await onVerify(d);
     else if (kind === 'backup') await onBackup(d);
     else if (kind === 'restore') await onRestore(d);
     else if (kind === 'rotate') await onRotate(d);
-    if (kind === 'entry' || kind === 'client' || kind === 'vehicle' || kind === 'driver' || kind === 'taxi' || kind === 'taxi-expense' || kind === 'assign' || kind === 'taxi-edit-vehicle' || kind === 'taxi-edit-driver' || kind === 'client-edit' || kind === 'backup' || kind === 'restore' || kind === 'rotate') f.reset?.();
-  } catch (err) { fail(err.message); }
+    if (kind === 'entry' || kind === 'client' || kind === 'vehicle' || kind === 'driver' || kind === 'taxi' || kind === 'taxi-expense' || kind === 'assign' || kind === 'taxi-edit-vehicle' || kind === 'taxi-edit-driver' || kind === 'client-edit' || kind === 'backup' || kind === 'restore' || kind === 'rotate' || kind === 'verify') f.reset?.();
+  } catch (err) { restoreUndo(); fail(err.message || 'Something went wrong.'); }
+  finally { busy = false; booksSnap = null; }
 });
 $('#lockBtn').onclick = lock;
 document.addEventListener('pointerdown', bump);

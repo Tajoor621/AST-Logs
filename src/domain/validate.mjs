@@ -5,6 +5,16 @@ import { balanceOn, statement } from './ledger.mjs';
 const TYPES = new Set(['fare', 'receipt', 'expense', 'commission']);
 const DATE = /^\d{4}-\d{2}-\d{2}$/;
 
+function realDate(iso) {
+  const m = /^(\d{4})-(\d{2})-(\d{2})$/.exec(iso);
+  if (!m) return false;
+  const y = Number(m[1]);
+  const month = Number(m[2]);
+  const day = Number(m[3]);
+  const dt = new Date(Date.UTC(y, month - 1, day));
+  return dt.getUTCFullYear() === y && dt.getUTCMonth() === month - 1 && dt.getUTCDate() === day;
+}
+
 function push(list, level, code, message) {
   list.push({ level, code, message });
 }
@@ -61,10 +71,12 @@ export function validateBooks(data, { today } = {}) {
     if (!TYPES.has(e.type)) add('error', 'type', `Ledger row ${e.id} has an unknown type.`);
     if (!Number.isSafeInteger(e.amount_minor) || e.amount_minor < 0) add('error', 'amount', `Ledger row ${e.id} has an invalid amount.`);
     if (!DATE.test(String(e.business_date || ''))) add('error', 'date', `Ledger row ${e.id} has an invalid date.`);
+    else if (!realDate(e.business_date)) add('warning', 'date-real', `Ledger row ${e.id} is not a real calendar date.`);
     else if (today && e.business_date > today && !e.voided_at) add('warning', 'future', `Ledger row ${e.id} is dated after today.`);
     if (e.voided_at != null && typeof e.voided_at !== 'string') add('error', 'void', `Ledger row ${e.id} has an invalid void mark.`);
   }
 
+  const commissionSum = new Map();
   for (const e of entries) {
     if (!e?.id) continue;
     const needsClient = e.type === 'receipt' || (e.type === 'fare' && !e.taxi_trip);
@@ -87,6 +99,13 @@ export function validateBooks(data, { today } = {}) {
           add('error', 'share-match', `Taxi commission ${e.id} does not match the driver share on the fare.`);
         }
       }
+      if (!e.voided_at && Number.isSafeInteger(e.amount_minor)) commissionSum.set(e.fare_id, (commissionSum.get(e.fare_id) || 0) + e.amount_minor);
+    }
+  }
+  for (const [fareId, total] of commissionSum) {
+    const fare = byId.get(fareId);
+    if (fare && fare.type === 'fare' && !fare.voided_at && Number.isSafeInteger(fare.amount_minor) && total > fare.amount_minor) {
+      add('error', 'commission-sum', `Commissions on fare ${fareId} add up to more than the fare.`);
     }
   }
 
@@ -107,6 +126,14 @@ export function validateBooks(data, { today } = {}) {
     const plate = v.plate || v.id;
     if (assigned.has(v.driver_id)) add('warning', 'assign', `One driver is assigned to both ${assigned.get(v.driver_id)} and ${plate}.`);
     else assigned.set(v.driver_id, plate);
+  }
+
+  const plates = new Set();
+  for (const v of vehicles) {
+    const plate = String(v?.plate || '').trim().toLowerCase();
+    if (!plate) continue;
+    if (plates.has(plate)) add('warning', 'plate', `Two vehicles use the plate ${v.plate}.`);
+    plates.add(plate);
   }
 
   return { ok: errors.length === 0, errors, warnings };

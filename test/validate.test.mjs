@@ -65,3 +65,20 @@ test('a future date is a warning', () => {
   assert.equal(report.ok, true);
   assert.ok(report.warnings.some((e) => e.code === 'future'));
 });
+
+test('commissions that together exceed the fare are rejected', () => {
+  const data = books();
+  data.entries.push({ id: 'k4', type: 'commission', fare_id: 'f1', business_date: '2026-10-26', amount_minor: 7000, voided_at: null });
+  data.entries.push({ id: 'k5', type: 'commission', fare_id: 'f1', business_date: '2026-10-26', amount_minor: 6000, voided_at: null });
+  const report = validateBooks(data, { today: '2026-10-30' });
+  assert.equal(report.ok, false);
+  assert.ok(report.errors.some((e) => e.code === 'commission-sum'));
+});
+
+test('an impossible calendar date is a warning', () => {
+  const data = books();
+  data.entries[0].business_date = '2026-02-31';
+  const report = validateBooks(data, { today: '2026-10-30' });
+  assert.equal(report.ok, true);
+  assert.ok(report.warnings.some((e) => e.code === 'date-real'));
+});

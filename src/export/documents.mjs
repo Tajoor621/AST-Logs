@@ -318,6 +318,12 @@ ${tail ? `<p class="docno">${esc(tail)}</p>` : ''}
 </section>`;
 }
 
+function sealMarkup(doc) {
+  if (!doc.sealJson) return '';
+  const note = doc.sealFingerprint ? `<p class="docno">Digitally signed · ${esc(doc.sealFingerprint)}</p>` : '';
+  return `${note}<script type="application/json" id="ast-signature">${doc.sealJson}</script>`;
+}
+
 function cashbookPage(doc) {
   return `<!doctype html>
 <html lang="en">
@@ -338,7 +344,7 @@ ${CASHBOOK_CSS}
 </head>
 <body>
 <div class="noprint"><button onclick="print()">Print A4</button><span>AST-Logs logo · clean A4 paper</span></div>
-<main class="page">${cashbookMarkup(doc)}</main>
+<main class="page">${cashbookMarkup(doc)}${sealMarkup(doc)}</main>
 </body>
 </html>`;
 }
@@ -424,6 +430,7 @@ dd{margin:0;font-weight:650}
 ${letter}
 ${tableHtml}
 ${slipHtml}
+${sealMarkup(doc)}
 </main>
 </body>
 </html>`;
