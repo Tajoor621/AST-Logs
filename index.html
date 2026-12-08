@@ -35,7 +35,9 @@ button.on{color:var(--acc);font-weight:600}
 button.d{color:var(--bad)}
 nav button{border:0;color:var(--mut);margin:0;padding:6px 8px}
 nav button.on{color:var(--acc)}
-table{width:100%;border-collapse:collapse;font-size:14px;display:block;overflow-x:auto;white-space:nowrap}
+table{width:100%;border-collapse:collapse;font-size:14px}
+.table-scroll{width:100%;overflow-x:auto;-webkit-overflow-scrolling:touch}
+.table-scroll table{white-space:nowrap}
 th,td{text-align:left;padding:7px 6px;border-bottom:1px solid var(--bd)}
 .n{text-align:right;font-variant-numeric:tabular-nums}
 .muted{color:var(--mut);font-size:13px}
@@ -70,6 +72,8 @@ import { a4Document, excelWorkbook, cashbookMarkup, cashbookFrom } from './src/e
 import { balanceOn, statement as checkedStatement } from './src/domain/ledger.mjs';
 import { validateBooks } from './src/domain/validate.mjs';
 import { appendAudit, verifyAudit, describeChange, auditExport } from './src/domain/audit.mjs';
+import { toMinor } from './src/domain/money.mjs';
+import { reviseEntry } from './src/domain/revise.mjs';
 import { createSigningKey, signPayload, verifyBlock, statementPayload, receiptsPayload, sealJson, readSignedBytes } from './src/security/sign.mjs';
 // AST-Logs logo is integrated in this module: header, letterhead, A4 paper, and Excel sheets.
 // ===== Helpers =====
@@ -77,19 +81,12 @@ const $ = (s) => document.querySelector(s);
 const enc = new TextEncoder(), dec = new TextDecoder();
 const esc = (s) => String(s ?? '').replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
 const money = (m, cur) => `${(m / 100).toFixed(2)} ${esc(cur)}`;
-const toMinor = (s) => {
-  const m = String(s).trim().match(/^(\d+)(?:\.(\d{1,2}))?$/);
-  if (!m) throw new Error('Enter an amount such as 12.50');
-  const n = Number(m[1]) * 100 + Number((m[2] || '').padEnd(2, '0'));
-  if (!Number.isSafeInteger(n)) throw new Error('Amount is too large');
-  return n;
-};
 const localDate = (d = new Date()) => new Date(d.getTime() - d.getTimezoneOffset() * 6e4).toISOString().slice(0, 10);
 const sumOf = (l) => l.reduce((t, e) => t + e.amount_minor, 0);
 const stamp = (e) => String(e?.created_at || e?.id || '');
 const asc = (a, b) => String(a.business_date || '').localeCompare(String(b.business_date || '')) || stamp(a).localeCompare(stamp(b));
 const desc = (a, b) => String(b.business_date || '').localeCompare(String(a.business_date || '')) || stamp(b).localeCompare(stamp(a));
-const tbl = (cols, rows) => `<table><thead><tr>${cols.map((c) => `<th class="${c.n ? 'n' : ''}">${c.h}</th>`).join('')}</tr></thead><tbody>${rows.map((r) => `<tr>${r.map((v, i) => `<td class="${cols[i].n ? 'n' : ''}">${v}</td>`).join('')}</tr>`).join('')}</tbody></table>`;
+const tbl = (cols, rows) => `<div class="table-scroll"><table><thead><tr>${cols.map((c) => `<th class="${c.n ? 'n' : ''}">${c.h}</th>`).join('')}</tr></thead><tbody>${rows.map((r) => `<tr>${r.map((v, i) => `<td class="${cols[i].n ? 'n' : ''}">${v}</td>`).join('')}</tr>`).join('')}</tbody></table></div>`;
 const TABS = [['dashboard', 'Dashboard'], ['taxi', 'Taxi Fleet'], ['clients', 'Clients'], ['ledger', 'Ledger'], ['reports', 'Reports'], ['settings', 'Settings']];
 const CATS = ['fuel', 'maintenance', 'insurance', 'toll', 'parking', 'wash', 'other'];
 const BUCKETS = ['Current', '1-30', '31-60', '61-90', '90+'];
@@ -114,12 +111,14 @@ function statement(c, E, from, to, number) {
 }
 function pl(E, from, to) {
   const r = E.filter((e) => !e.voided_at && e.business_date >= from && e.business_date <= to);
-  const income = sumOf(r.filter((e) => e.type === 'fare'));
+  const fares = r.filter((e) => e.type === 'fare');
+  const income = sumOf(fares);
+  const taxi = sumOf(fares.filter((e) => e.taxi_trip));
   const exp = r.filter((e) => e.type === 'expense');
   const commission = sumOf(r.filter((e) => e.type === 'commission'));
   const byCat = {};
   for (const e of exp) { const k = e.category || 'other'; byCat[k] = (byCat[k] || 0) + e.amount_minor; }
-  return { income, byCat, commission, net: income - sumOf(exp) - commission };
+  return { income, clientIncome: income - taxi, taxi, byCat, commission, net: income - sumOf(exp) - commission };
 }
 function aging(c, E, asOf) {
   const mine = E.filter((e) => e.client_id === c.id && !e.voided_at && e.business_date <= asOf);
@@ -224,6 +223,10 @@ async function kvSet(k, v) {
   const db = await idb();
   return new Promise((res, rej) => { const t = db.transaction('kv', 'readwrite'); t.objectStore('kv').put(v, k); t.oncomplete = () => res(); t.onerror = () => rej(t.error); });
 }
+async function kvDel(k) {
+  const db = await idb();
+  return new Promise((res, rej) => { const t = db.transaction('kv', 'readwrite'); t.objectStore('kv').delete(k); t.oncomplete = () => res(); t.onerror = () => rej(t.error); });
+}
 async function sealJSON(obj) {
   const k = await subtle.importKey('raw', dek, 'AES-GCM', false, ['encrypt']);
   const iv = rnd(12);
@@ -265,6 +268,7 @@ let draftType = 'fare', ledgerFilter = 'all', repFrom = null, repTo = null, repC
 let logoBytes = null, logoHref = '';
 let audit = { ok: true, errors: [], warnings: [] };
 let booksSnap = null, saveNote = null, fileSeal = null, verifyText = '', verifyOk = false, busy = false;
+let entryEdit = null, ledgerQuery = '', brokenVault = false, hasPreRestore = false;
 function armUndo() { if (S) booksSnap = JSON.parse(JSON.stringify(S)); }
 async function restoreUndo() {
   if (!booksSnap) return;
@@ -348,8 +352,8 @@ async function stampedStatement() {
   return { ...preview, number };
 }
 function activeClient() {
-  const act = S.clients.filter((c) => c.is_active);
-  const c = act.find((x) => x.id === (repClient || act[0]?.id));
+  const list = S.clients || [];
+  const c = list.find((x) => x.id === repClient) || list.find((x) => x.is_active) || list[0];
   if (!c) throw new Error('Choose a client');
   return c;
 }
@@ -535,6 +539,7 @@ const ok = (m) => { flash = { m, ok: true }; render(); };
 const fail = (m) => { flash = { m, ok: false }; render(); };
 function bump() { clearTimeout(idle); if (S) idle = setTimeout(lock, (S.lockMinutes || 10) * 6e4); }
 function lock() {
+  if (busy) { if (S) idle = setTimeout(lock, (S.lockMinutes || 10) * 6e4); return; }
   document.getElementById('paper-view')?.remove();
   if (dek) dek.fill(0);
   dek = null; S = null; booksSnap = null; fileSeal = null; pending = null; newCodeText = null; verifyText = ''; flash = null; view = 'dashboard';
@@ -542,10 +547,12 @@ function lock() {
 }
 async function openApp() {
   const sealed = await kvGet('data');
-  if (!sealed) throw new Error('The encrypted books are missing on this device.');
+  if (!sealed) { brokenVault = true; S = null; render(); return; }
+  brokenVault = false;
   S = await openJSON(sealed);
   S.vehicles ||= []; S.drivers ||= []; S.clients ||= []; S.entries ||= [];
   if (!Array.isArray(S.audit)) S.audit = [];
+  hasPreRestore = !!(await kvGet('pre-restore'));
   if (!TABS.some(([v]) => v === view) && view !== 'entry') view = 'dashboard';
   await refreshAudit(); flash = null; bump(); render();
 }
@@ -573,20 +580,33 @@ function lockView() {
   <details style="margin-top:14px"><summary class="muted">Forgot passphrase? Use recovery code</summary>
   <form data-form="recover"><label>Recovery code</label><input name="code" required><button>Unlock with recovery code</button></form></details></div>`;
 }
+function brokenView() {
+  return `<div class="wrap card">${brandLockup}<h2>Books missing</h2>
+  <p>The vault on this device has no encrypted books, so it cannot be opened.</p>
+  <button class="d" data-act="erase-vault">Erase this device and start again</button></div>`;
+}
+function periodSplit(from, to) {
+  const rows = S.entries.filter((e) => !e.voided_at && e.business_date >= from && e.business_date <= to);
+  const client = sumOf(rows.filter((e) => e.type === 'fare' && !e.taxi_trip));
+  const taxi = sumOf(rows.filter((e) => e.type === 'fare' && e.taxi_trip));
+  const costs = sumOf(rows.filter((e) => e.type === 'expense' || e.type === 'commission'));
+  return { client, taxi, costs, net: client + taxi - costs };
+}
 function dashboardView() {
   const t = localDate(), cur = S.meta.currency, month = t.slice(0, 8) + '01';
-  const fares = (from, to) => sumOf(S.entries.filter((e) => e.type === 'fare' && !e.voided_at && e.business_date >= from && e.business_date <= to));
-  const owing = S.clients.filter((c) => c.is_active).map((c) => ({ c, b: bal(c, S.entries, (e) => e.business_date <= t) })).filter((x) => x.b > 0).sort((a, b) => b.b - a.b);
+  const today = periodSplit(t, t), monthFig = periodSplit(month, t);
+  const owing = S.clients.map((c) => ({ c, b: bal(c, S.entries, (e) => e.business_date <= t) })).filter((x) => x.b > 0).sort((a, b) => b.b - a.b);
   const outstanding = owing.reduce((s, x) => s + x.b, 0);
+  const line = (fig) => `Client ${money(fig.client, cur)} · Taxi ${money(fig.taxi, cur)} · Costs ${money(fig.costs, cur)}`;
   return `${auditBanner()}<div class="stats">
   <div class="card"><div class="muted">Outstanding</div><div class="big">${money(outstanding, cur)}</div></div>
-  <div class="card"><div class="muted">Fares today</div><div class="big">${money(fares(t, t), cur)}</div></div>
-  <div class="card"><div class="muted">Fares this month</div><div class="big">${money(fares(month, t), cur)}</div></div></div>
+  <div class="card"><div class="muted">Today</div><div class="big">${money(today.net, cur)}</div><p class="muted">${line(today)}</p></div>
+  <div class="card"><div class="muted">This month</div><div class="big">${money(monthFig.net, cur)}</div><p class="muted">${line(monthFig)}</p></div></div>
   <div class="card"><h2>Quick actions</h2>
   <button class="p" data-act="new" data-type="fare">New fare</button><button data-act="nav" data-view="taxi">Taxi Fleet</button>
   <button data-act="new" data-type="receipt">Record payment</button>
   <button data-act="new" data-type="expense">Add expense</button></div>
-  <div class="card"><h2>Clients owing</h2>${owing.length ? tbl([{ h: 'Client' }, { h: 'Balance', n: 1 }], owing.map((x) => [esc(x.c.name), money(x.b, cur)])) : '<p class="muted">Nobody owes money right now.</p>'}</div>`;
+  <div class="card"><h2>Clients owing</h2>${owing.length ? tbl([{ h: 'Client' }, { h: 'Balance', n: 1 }], owing.map((x) => [esc(x.c.name) + (x.c.is_active ? '' : ' <span class="muted">(inactive)</span>'), money(x.b, cur)])) : '<p class="muted">Nobody owes money right now.</p>'}</div>`;
 }
 function entryView() {
   const act = S.clients.filter((c) => c.is_active), t = draftType, cur = S.meta.currency;
@@ -657,24 +677,45 @@ function clientsView() {
 }
 function ledgerView() {
   const cur = S.meta.currency, name = (id) => S.clients.find((c) => c.id === id)?.name || '';
+  const q = ledgerQuery.trim().toLowerCase();
   const rows = S.entries.filter((e) => ledgerFilter === 'all' || e.type === ledgerFilter)
-    .sort(desc).slice(0, 300)
-    .map((e) => `<tr class="${e.voided_at ? 'voided' : ''}"><td>${e.business_date}</td><td>${e.type}</td><td>${esc(name(e.client_id) || e.category || '')}</td><td>${esc(e.description || '')}</td><td class="n">${money(e.amount_minor, cur)}</td><td>${e.voided_at ? '<span class="muted">voided</span>' : `<button class="d" data-act="void" data-id="${e.id}">Void</button>`}</td></tr>`).join('');
-  return `<div class="card"><h2>Ledger</h2>
-  <label>Show</label><select data-act="filter" style="max-width:220px">${['all', 'fare', 'receipt', 'expense', 'commission'].map((x) => `<option value="${x}" ${x === ledgerFilter ? 'selected' : ''}>${x}</option>`).join('')}</select>
-  <p class="muted">Most recent 300 entries. Voiding keeps the row for audit but removes it from all totals.</p>
-  <table><thead><tr><th>Date</th><th>Type</th><th>Client / category</th><th>Note</th><th class="n">Amount</th><th></th></tr></thead><tbody>${rows || '<tr><td class="muted" colspan="6">No entries.</td></tr>'}</tbody></table></div>`;
+    .filter((e) => {
+      if (!q) return true;
+      const blob = [e.type, e.business_date, name(e.client_id), e.category, e.description, (e.amount_minor / 100).toFixed(2)].join(' ').toLowerCase();
+      return blob.includes(q);
+    })
+    .sort(desc).slice(0, 300);
+  const body = rows.map((e) => {
+    const actions = e.voided_at
+      ? '<span class="muted">voided</span>'
+      : `${e.type === 'commission' ? '' : `<button data-act="entry-edit" data-id="${e.id}">Correct</button>`}<button class="d" data-act="void" data-id="${e.id}">Void</button>`;
+    return `<tr class="${e.voided_at ? 'voided' : ''}"><td>${e.business_date}</td><td>${e.type}</td><td>${esc(name(e.client_id) || e.category || '')}</td><td>${esc(e.description || '')}</td><td class="n">${money(e.amount_minor, cur)}</td><td>${actions}</td></tr>`;
+  }).join('');
+  const editing = entryEdit ? S.entries.find((e) => e.id === entryEdit && !e.voided_at && e.type !== 'commission') : null;
+  const share = editing?.taxi_trip && editing.amount_minor ? String(Math.round((editing.driver_share_minor || 0) * 10000 / editing.amount_minor) / 100) : '';
+  const editCard = editing ? `<div class="card"><h2>Correct entry</h2><form data-form="entry-edit" data-id="${editing.id}"><div class="row">
+    <div><label>Date</label><input type="date" name="date" value="${esc(editing.business_date)}" required></div>
+    <div><label>Amount (${esc(cur)})</label><input name="amount" inputmode="decimal" value="${(editing.amount_minor / 100).toFixed(2)}" required></div>
+    ${editing.type === 'receipt' ? `<div><label>Method</label><select name="method">${['cash', 'card', 'bank'].map((m) => `<option ${m === editing.payment_method ? 'selected' : ''}>${m}</option>`).join('')}</select></div>` : ''}
+    ${editing.type === 'expense' ? `<div><label>Category</label><select name="category">${CATS.map((c) => `<option ${c === (editing.category || 'other') ? 'selected' : ''}>${c}</option>`).join('')}</select></div>` : ''}
+    ${editing.taxi_trip ? `<div><label>Driver share %</label><input name="share" inputmode="decimal" value="${esc(share)}" required></div><div><label>Trip count</label><input name="trips" type="number" min="1" value="${editing.trip_count || 1}" required></div>` : ''}
+    </div><label>Note</label><input name="desc" value="${esc(editing.description || '')}"><button class="p">Save correction</button><button type="button" data-act="entry-edit-cancel">Cancel</button></form></div>` : '';
+  return `${editCard}<div class="card"><h2>Ledger</h2>
+  <div class="row"><div><label>Show</label><select data-act="filter">${['all', 'fare', 'receipt', 'expense', 'commission'].map((x) => `<option value="${x}" ${x === ledgerFilter ? 'selected' : ''}>${x}</option>`).join('')}</select></div>
+  <div><label>Search</label><input id="ledgerq" value="${esc(ledgerQuery)}" placeholder="Client, note, date, amount"></div></div>
+  <p class="muted">${rows.length} shown. Correct a wrong date, amount, or note. Voiding keeps the row but removes it from totals. Driver-share rows follow their fare.</p>
+  <div class="table-scroll"><table><thead><tr><th>Date</th><th>Type</th><th>Client / category</th><th>Note</th><th class="n">Amount</th><th></th></tr></thead><tbody>${body || '<tr><td class="muted" colspan="6">No entries.</td></tr>'}</tbody></table></div></div>`;
 }
 function reportsView() {
   const { from, to, invalid } = reportBounds(), cur = S.meta.currency;
-  const act = S.clients.filter((c) => c.is_active);
-  const p = invalid ? { income: 0, byCat: {}, commission: 0, net: 0 } : pl(S.entries, from, to);
+  const people = S.clients.slice();
+  const p = invalid ? { income: 0, clientIncome: 0, taxi: 0, byCat: {}, commission: 0, net: 0 } : pl(S.entries, from, to);
   const exportBar = (doc) => `<div class="toolbar">
   <button class="p" data-act="paper" data-doc="${doc}">A4 paper</button>
   <button data-act="sheet" data-doc="${doc}">Excel sheet</button>
   <button data-act="share" data-doc="${doc}" data-fmt="a4">Share A4</button>
   <button data-act="share" data-doc="${doc}" data-fmt="xlsx">Share Excel</button></div>`;
-  const chosen = act.find((c) => c.id === (repClient || act[0]?.id));
+  const chosen = people.find((c) => c.id === repClient) || people.find((c) => c.is_active) || people[0];
   let stHTML = invalid ? '<p class="err">From must be on or before To.</p>' : '';
   if (!invalid && chosen) {
     const st = { ...statement(chosen, S.entries, from, to, ''), name: chosen.name };
@@ -692,29 +733,32 @@ function reportsView() {
     ${exportBar('statement')}`;
   }
   const receiptCount = !invalid && chosen ? S.entries.filter((e) => e.type === 'receipt' && !e.voided_at && e.client_id === chosen.id && e.business_date >= from && e.business_date <= to).length : 0;
-  const plRows = [['Fares (income)', money(p.income, cur)], ...Object.entries(p.byCat).map(([k, v]) => [`Expense: ${esc(k)}`, money(v, cur)]), ['Driver commission', money(p.commission, cur)], ['<b>Net profit</b>', `<b>${money(p.net, cur)}</b>`]];
-  const agRows = act.map((c) => { const a = aging(c, S.entries, to); return [esc(c.name), ...a.map((v) => money(v, cur)), money(a.reduce((s, v) => s + v, 0), cur)]; });
+  const plRows = [['Client fares', money(p.clientIncome, cur)], ['Taxi revenue', money(p.taxi, cur)], ...Object.entries(p.byCat).map(([k, v]) => [`Expense: ${esc(k)}`, money(v, cur)]), ['Driver commission', money(p.commission, cur)], ['<b>Net profit</b>', `<b>${money(p.net, cur)}</b>`]];
+  const agRows = people.map((c) => { const a = aging(c, S.entries, to); return [esc(c.name) + (c.is_active ? '' : ' <span class="muted">(inactive)</span>'), ...a.map((v) => money(v, cur)), money(a.reduce((s, v) => s + v, 0), cur)]; });
   return `<div class="card"><h2>Period</h2><div class="toolbar"><button type="button" data-act="alldates">All dates</button><button type="button" data-act="thismonth">This month</button></div><div class="row">
   <div><label>From</label><input type="date" id="pf" data-act="period" value="${from}"></div>
   <div><label>To</label><input type="date" id="pt" data-act="period" value="${to}"></div></div></div>
   <div class="card"><h2>Client statement</h2>
-  <label>Client</label><select id="stc" data-act="clientpick">${act.map((c) => `<option value="${c.id}" ${c.id === chosen?.id ? 'selected' : ''}>${esc(c.name)}</option>`).join('')}</select>
+  <label>Client</label><select id="stc" data-act="clientpick">${people.map((c) => `<option value="${c.id}" ${c.id === chosen?.id ? 'selected' : ''}>${esc(c.name)}${c.is_active ? '' : ' (inactive)'}</option>`).join('')}</select>
   ${chosen ? '' : '<p class="muted">Add a client to build a statement.</p>'}${stHTML}</div>
   <div class="card"><h2>Receipts</h2>
   <p class="muted">${chosen ? `${receiptCount} receipt${receiptCount === 1 ? '' : 's'} for ${esc(chosen.name)} from ${from} to ${to}.` : 'Add a client to issue receipts.'} Each file is either clean A4 paper or an Excel sheet, carries the AST-Logs logo, and is digitally signed.</p>
   ${chosen ? exportBar('receipts') : ''}</div>
   <div class="card"><h2>Profit and loss</h2>${tbl([{ h: 'Item' }, { h: 'Amount', n: 1 }], plRows)}</div>
-  <div class="card"><h2>Receivables aging (as of ${to})</h2>${act.length ? tbl([{ h: 'Client' }, ...BUCKETS.map((h) => ({ h, n: 1 })), { h: 'Total', n: 1 }], agRows) : '<p class="muted">No active clients.</p>'}</div>`;
+  <div class="card"><h2>Receivables aging (as of ${to})</h2>${people.length ? tbl([{ h: 'Client' }, ...BUCKETS.map((h) => ({ h, n: 1 })), { h: 'Total', n: 1 }], agRows) : '<p class="muted">No clients.</p>'}</div>`;
 }
 function settingsView() {
-  return `<div class="card"><h2>Business</h2><p>${esc(S.meta.business)} · currency ${esc(S.meta.currency)} (set at setup)</p>
+  return `<div class="card"><h2>Business</h2>
+  <form data-form="business"><label>Business name</label><input name="biz" value="${esc(S.meta.business)}" required><button class="p">Save name</button></form>
+  <p class="muted">Currency ${esc(S.meta.currency)} stays as it was at setup. Amounts are not converted.</p>
   <label>Auto-lock after inactivity</label><select data-act="lockmin" style="max-width:220px">${[5, 10, 15, 30].map((m) => `<option value="${m}" ${m === (S.lockMinutes || 10) ? 'selected' : ''}>${m} minutes</option>`).join('')}</select></div>
   <div class="card"><h2>Encrypted backup</h2><p class="muted">Downloads an .astlogs file encrypted with your passphrase. Keep a copy somewhere other than this device.</p>
   <form data-form="backup"><label>Passphrase</label><input name="pass" type="password" required><button class="p">Download backup</button></form></div>
   <div class="card"><h2>Restore backup</h2><p class="muted">Replaces all current data. The current data is kept as a local pre-restore copy first.</p>
   <form data-form="restore"><input type="file" name="file" accept=".astlogs" required style="margin-top:8px">
   <label>Passphrase used when the backup was made</label><input name="pass" type="password" required>
-  <label><input type="checkbox" required style="width:auto"> I understand current data will be replaced</label><button class="p">Restore</button></form></div>
+  <label><input type="checkbox" required style="width:auto"> I understand current data will be replaced</label><button class="p">Restore</button></form>
+  ${hasPreRestore ? '<p><button type="button" data-act="revert-restore">Put back the books from before the last restore</button></p>' : ''}</div>
   <div class="card"><h2>Recovery code</h2><form data-form="rotate"><label>Passphrase</label><input name="pass" type="password" required><button class="p">Generate new recovery code</button></form>
   ${newCodeText ? `<p class="big" style="word-break:break-all">${esc(newCodeText)}</p><p class="muted">The previous code no longer works. Store this one now.</p>` : ''}</div>
   <div class="card"><h2>Data check</h2><p class="muted">Runs on unlock and before every save. A failed check is not written into the encrypted books. A rejected edit is discarded, so the open books stay on the last good copy. Voiding still saves, so a bad row can be removed.</p>${auditList()}<button type="button" data-act="audit">Run data check</button></div>
@@ -733,15 +777,25 @@ function settingsView() {
 // ===== Rendering =====
 function render() {
   const app = $('#app');
+  const keep = document.activeElement;
+  const keepId = keep?.id || '';
+  const keepSel = keep && typeof keep.selectionStart === 'number' ? [keep.selectionStart, keep.selectionEnd] : null;
   const fl = flash ? `<div class="card ${flash.ok ? 'ok' : 'err'}">${esc(flash.m)}</div>` : '';
   $('#hdr').hidden = !S || !!pending;
   if (pending) { app.innerHTML = fl + recoveryView(); return; }
   if (!record) { app.innerHTML = fl + setupView(); return; }
-  if (!S) { app.innerHTML = fl + lockView(); return; }
+  if (brokenVault || !S) { app.innerHTML = fl + (brokenVault ? brokenView() : lockView()); return; }
   const tab = view === 'entry' ? 'dashboard' : view;
   $('#nav').innerHTML = TABS.map(([v, l]) => `<button data-act="nav" data-view="${v}" class="${v === tab ? 'on' : ''}">${l}</button>`).join('');
   const V = { dashboard: dashboardView, taxi: taxiView, entry: entryView, clients: clientsView, ledger: ledgerView, reports: reportsView, settings: settingsView };
   app.innerHTML = fl + V[view]();
+  if (keepId) {
+    const next = document.getElementById(keepId);
+    if (next) {
+      next.focus();
+      if (keepSel) next.setSelectionRange(keepSel[0], keepSel[1]);
+    }
+  }
 }
 
 // ===== Actions =====
@@ -805,6 +859,29 @@ const acts = {
   'taxi-csv': () => { const rows=[['Date','Vehicle','Driver','Gross','Driver share','Fleet share','Trip count','Distance km','Notes'],...S.entries.filter(e=>e.type==='fare'&&e.taxi_trip&&!e.voided_at).map(e=>[e.business_date,S.vehicles.find(v=>v.id===e.vehicle_id)?.plate||'',S.drivers.find(d=>d.id===e.driver_id)?.name||'',(e.amount_minor/100).toFixed(2),(e.driver_share_minor/100).toFixed(2),((e.amount_minor-(e.driver_share_minor||0))/100).toFixed(2),e.trip_count||1,e.distance_km||'',e.description||''])]; const csv=rows.map(r=>r.map(v=>`"${String(v).replace(/"/g,'""')}"`).join(',')).join('\r\n'); const url=URL.createObjectURL(new Blob(['\ufeff'+csv],{type:'text/csv'})); Object.assign(document.createElement('a'),{href:url,download:`ast-logs-taxi-${localDate()}.csv`}).click(); setTimeout(()=>URL.revokeObjectURL(url),2000); },
   'audit-export': () => { saveBytes(`ast-logs-audit-${localDate()}.json`, 'application/json', JSON.stringify(auditExport(S), null, 2)); ok('Audit log downloaded.'); },
   'audit-tip': async () => { const tip = (S.audit || []).length ? S.audit[S.audit.length - 1].hash : ''; if (!tip) throw new Error('The audit chain has not started.'); if (navigator.clipboard?.writeText) { await navigator.clipboard.writeText(tip); ok('Chain tip copied.'); } else ok(tip); },
+  'entry-edit': (b) => { entryEdit = b.dataset.id; view = 'ledger'; render(); },
+  'entry-edit-cancel': () => { entryEdit = null; render(); },
+  'revert-restore': async () => {
+    const sealed = await kvGet('pre-restore');
+    if (!sealed) throw new Error('No pre-restore copy on this device.');
+    const obj = await openJSON(sealed);
+    if (!obj || !Array.isArray(obj.clients) || !Array.isArray(obj.entries)) throw new Error('The pre-restore copy is not valid.');
+    saveNote = { action: 'restore', note: 'Pre-restore copy put back' };
+    S = obj;
+    S.vehicles ||= []; S.drivers ||= []; S.clients ||= []; S.entries ||= [];
+    if (!Array.isArray(S.audit)) S.audit = [];
+    await save();
+    await kvDel('pre-restore');
+    hasPreRestore = false;
+    ok('The books from before the last restore are back.');
+  },
+  'erase-vault': async () => {
+    if (!confirm('Erase the vault on this device? The encrypted books on this device will be removed.')) return;
+    if (dek) dek.fill(0);
+    await kvDel('vault'); await kvDel('data'); await kvDel('pre-restore');
+    record = null; dek = null; S = null; brokenVault = false; hasPreRestore = false; pending = null;
+    ok('This device is clear. Create a new vault.');
+  },
   lock: () => lock(),
 };
 
@@ -821,7 +898,14 @@ async function onSetup(d) {
 async function onAck() {
   await kvSet('vault', pending.record);
   record = pending.record; dek = pending.dek; S = pending.S; pending = null;
-  await save(); view = 'dashboard'; bump(); ok('Vault created. Your data is encrypted on this device.');
+  try { await save(); }
+  catch (err) {
+    try { await kvDel('vault'); } catch { /* leave the device able to start again */ }
+    if (dek) dek.fill(0);
+    record = null; dek = null; S = null;
+    throw err;
+  }
+  view = 'dashboard'; bump(); ok('Vault created. Your data is encrypted on this device.');
 }
 async function onEntry(f, d) {
   const type = f.dataset.type, amount = toMinor(d.get('amount'));
@@ -876,6 +960,7 @@ async function onRestore(d) {
   const report = validateBooks(restored, { today: localDate() });
   if (!report.ok) throw new Error(report.errors[0].message);
   await kvSet('pre-restore', await sealJSON(S));
+  hasPreRestore = true;
   saveNote = { action: 'restore', note: 'Backup restored' };
   S = { ...obj, vehicles: obj.vehicles || [], drivers: obj.drivers || [], lockMinutes: obj.lockMinutes || 10, seq: obj.seq || 0, audit: obj.audit || [] };
   await save();
@@ -974,15 +1059,33 @@ document.addEventListener('submit', async (e) => {
     else if (kind === 'driver') { const name=String(d.get('name')).trim(); if(S.drivers.some(x=>x.name.toLowerCase()===name.toLowerCase())) throw new Error('Driver already exists.'); S.drivers.push({id:crypto.randomUUID(),name,phone:String(d.get('phone')||'').trim(),ref:String(d.get('ref')||'').trim(),active:true,created_at:new Date().toISOString()}); await save(); ok('Driver added'); }
     else if (kind === 'taxi-expense') { const amt=toMinor(d.get('amount')); if(amt<=0) throw new Error('Expense amount must be greater than zero.'); const vehicleId=d.get('vehicle')||''; const vehicle=S.vehicles.find(v=>v.id===vehicleId&&v.active); if(!vehicle) throw new Error('Choose an active vehicle.'); S.entries.push({id:crypto.randomUUID(),type:'expense',taxi_expense:true,vehicle_id:vehicle.id,business_date:d.get('date'),amount_minor:amt,category:d.get('category'),description:String(d.get('desc')||'').trim(),created_at:new Date().toISOString(),voided_at:null}); await save(); ok('Vehicle expense recorded'); }
     else if (kind === 'taxi') { const amt=toMinor(d.get('amount')), share=Number(d.get('share')), trips=Number(d.get('trips')); if(amt<=0) throw new Error('Revenue must be greater than zero.'); if(!Number.isFinite(share)||share<0||share>100) throw new Error('Driver share must be 0–100%.'); if(!Number.isInteger(trips)||trips<1) throw new Error('Trip count must be a whole number of at least 1.'); const vehicle=S.vehicles.find(v=>v.id===d.get('vehicle')&&v.active), driver=S.drivers.find(x=>x.id===d.get('driver')&&x.active); if(!vehicle||!driver) throw new Error('Select an active vehicle and driver.'); if(vehicle.driver_id&&vehicle.driver_id!==driver.id) throw new Error('Vehicle assigned to a different driver.'); if(S.vehicles.some(v=>v.active&&v.id!==vehicle.id&&v.driver_id===driver.id)) throw new Error('Driver assigned to another active vehicle.'); const now=new Date().toISOString(), com=taxiCommissionMinor(amt,share), e=createTaxiRevenueEntry({id:crypto.randomUUID(),vehicleId:vehicle.id,driverId:driver.id,date:d.get('date'),grossMinor:amt,sharePercent:share,tripCount:trips,distanceKm:Number(d.get('distance'))||0,description:d.get('desc')||'',createdAt:now}); S.entries.push(e); if(com) S.entries.push({id:crypto.randomUUID(),type:'commission',taxi_trip:true,fare_id:e.id,vehicle_id:vehicle.id,driver_id:driver.id,business_date:e.business_date,amount_minor:com,category:'driver_commission',description:'Taxi driver share',created_at:now,voided_at:null}); if(!vehicle.driver_id) vehicle.driver_id=driver.id; if(e.distance_km>0) vehicle.odometer=(Number(vehicle.odometer)||0)+e.distance_km; await save(); ok(`Taxi revenue saved: ${money(amt,S.meta.currency)} · Driver share ${money(com,S.meta.currency)}`); }
+    else if (kind === 'business') { const name = String(d.get('biz') || '').trim(); if (!name) throw new Error('Business name is required'); S.meta.business = name; await save(); ok('Business name saved'); }
+    else if (kind === 'entry-edit') {
+      const patch = { date: d.get('date'), amount_minor: toMinor(d.get('amount')), description: d.get('desc') || '' };
+      if (d.get('method')) patch.payment_method = d.get('method');
+      if (d.get('category')) patch.category = d.get('category');
+      if (d.get('share') != null && String(d.get('share')) !== '') patch.sharePercent = Number(d.get('share'));
+      if (d.get('trips')) patch.tripCount = Number(d.get('trips'));
+      const next = reviseEntry(S, f.dataset.id, patch);
+      S.entries = next.entries;
+      entryEdit = null;
+      await save();
+      ok('Entry corrected');
+    }
     else if (kind === 'verify') await onVerify(d);
     else if (kind === 'backup') await onBackup(d);
     else if (kind === 'restore') await onRestore(d);
     else if (kind === 'rotate') await onRotate(d);
-    if (kind === 'entry' || kind === 'client' || kind === 'vehicle' || kind === 'driver' || kind === 'taxi' || kind === 'taxi-expense' || kind === 'assign' || kind === 'taxi-edit-vehicle' || kind === 'taxi-edit-driver' || kind === 'client-edit' || kind === 'backup' || kind === 'restore' || kind === 'rotate' || kind === 'verify') f.reset?.();
+    if (kind === 'entry' || kind === 'client' || kind === 'vehicle' || kind === 'driver' || kind === 'taxi' || kind === 'taxi-expense' || kind === 'assign' || kind === 'taxi-edit-vehicle' || kind === 'taxi-edit-driver' || kind === 'client-edit' || kind === 'backup' || kind === 'restore' || kind === 'rotate' || kind === 'verify' || kind === 'business' || kind === 'entry-edit') f.reset?.();
   } catch (err) { await restoreUndo(); fail(err.message || 'Something went wrong.'); }
   finally { busy = false; booksSnap = null; }
 });
 $('#lockBtn').onclick = lock;
+document.addEventListener('input', (e) => {
+  if (e.target.id !== 'ledgerq' || busy) return;
+  ledgerQuery = e.target.value;
+  render();
+});
 document.addEventListener('pointerdown', bump);
 document.addEventListener('keydown', bump);
 document.addEventListener('visibilitychange', () => {
@@ -991,7 +1094,8 @@ document.addEventListener('visibilitychange', () => {
 });
 
 // ===== Boot =====
-record = (await kvGet('vault')) || null;
+try { record = (await kvGet('vault')) || null; }
+catch (err) { record = null; flash = { m: err.message || 'This browser blocked local storage.', ok: false }; }
 const qView = new URLSearchParams(location.search).get('view');
 if (qView && (TABS.some(([v]) => v === qView) || qView === 'entry')) view = qView;
 ensureLogo();

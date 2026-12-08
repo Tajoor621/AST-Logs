@@ -129,6 +129,13 @@ export function describeChange(before, after) {
   const notes = [];
   const oldEntries = new Map((before.entries || []).map((entry) => [entry.id, entry]));
   const addedFares = new Set((after.entries || []).filter((entry) => !oldEntries.has(entry.id) && entry.type === 'fare').map((entry) => entry.id));
+  const changedFares = new Set();
+  for (const entry of after.entries || []) {
+    const old = oldEntries.get(entry.id);
+    if (old && entry.type === 'fare' && !old.voided_at && !entry.voided_at && (old.amount_minor !== entry.amount_minor || old.business_date !== entry.business_date || String(old.description || '') !== String(entry.description || ''))) {
+      changedFares.add(entry.id);
+    }
+  }
   for (const entry of after.entries || []) {
     const old = oldEntries.get(entry.id);
     if (!old) {
@@ -136,6 +143,15 @@ export function describeChange(before, after) {
       notes.push({ action: entry.type || 'save', note: entryNote(entry, after) });
     } else if (!old.voided_at && entry.voided_at) {
       notes.push({ action: 'void', note: `Voided ${entryNote(entry, after)}` });
+    } else if (!old.voided_at && !entry.voided_at) {
+      if (entry.type === 'commission' && changedFares.has(entry.fare_id)) continue;
+      const bits = [];
+      if (old.amount_minor !== entry.amount_minor) bits.push(`amount ${money(old.amount_minor, after.meta?.currency)} to ${money(entry.amount_minor, after.meta?.currency)}`);
+      if (old.business_date !== entry.business_date) bits.push(`date ${old.business_date} to ${entry.business_date}`);
+      if (String(old.description || '') !== String(entry.description || '')) bits.push('note');
+      if (entry.type === 'receipt' && old.payment_method !== entry.payment_method) bits.push('method');
+      if (entry.type === 'expense' && old.category !== entry.category) bits.push('category');
+      if (bits.length) notes.push({ action: 'edit', note: `Corrected ${entryNote(entry, after)} (${bits.join(', ')})` });
     }
   }
   const oldClients = new Map((before.clients || []).map((client) => [client.id, client]));
@@ -145,14 +161,24 @@ export function describeChange(before, after) {
     else if (old.name !== client.name) notes.push({ action: 'client', note: `Client renamed to ${client.name}` });
     else if (old.is_active && !client.is_active) notes.push({ action: 'client', note: `Client ${client.name} deactivated` });
     else if (!old.is_active && client.is_active) notes.push({ action: 'client', note: `Client ${client.name} reactivated` });
+    else if ((old.phone || '') !== (client.phone || '')) notes.push({ action: 'client', note: `Client ${client.name} phone updated` });
   }
   const oldVehicles = new Map((before.vehicles || []).map((vehicle) => [vehicle.id, vehicle]));
   for (const vehicle of after.vehicles || []) {
-    if (!oldVehicles.has(vehicle.id)) notes.push({ action: 'vehicle', note: `Vehicle ${vehicle.plate || ''} added`.trim() });
+    const old = oldVehicles.get(vehicle.id);
+    if (!old) notes.push({ action: 'vehicle', note: `Vehicle ${vehicle.plate || ''} added`.trim() });
+    else if (old.plate !== vehicle.plate) notes.push({ action: 'vehicle', note: `Vehicle plate changed to ${vehicle.plate}` });
   }
   for (const vehicle of before.vehicles || []) {
     if (!(after.vehicles || []).some((item) => item.id === vehicle.id)) notes.push({ action: 'vehicle', note: `Vehicle ${vehicle.plate || ''} removed`.trim() });
   }
+  const oldDrivers = new Map((before.drivers || []).map((driver) => [driver.id, driver]));
+  for (const driver of after.drivers || []) {
+    const old = oldDrivers.get(driver.id);
+    if (!old) notes.push({ action: 'driver', note: `Driver ${driver.name} added` });
+    else if (old.name !== driver.name) notes.push({ action: 'driver', note: `Driver renamed to ${driver.name}` });
+  }
+  if ((before.meta?.business || '') !== (after.meta?.business || '')) notes.push({ action: 'settings', note: `Business renamed to ${after.meta?.business || ''}` });
   if ((before.seq || 0) !== (after.seq || 0)) notes.push({ action: 'statement', note: `Statement sequence ${after.seq || 0}` });
   if ((before.lockMinutes || 0) !== (after.lockMinutes || 0)) notes.push({ action: 'settings', note: `Auto-lock set to ${after.lockMinutes} minutes` });
   if (!before.signing?.publicJwk && after.signing?.publicJwk && !notes.length) return { action: 'key', note: 'Signing key created' };

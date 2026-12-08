@@ -81,3 +81,12 @@ test('describeChange names the fare and a later void', () => {
   voided.entries[0].voided_at = '2026-10-29T00:00:00.000Z';
   assert.match(describeChange(added, voided).note, /^Voided Fare/);
 });
+
+test('describeChange names a correction', () => {
+  const before = books();
+  before.entries.push({ id: 'f1', type: 'fare', client_id: 'c1', amount_minor: 12000, business_date: '2026-10-26', description: 'old', voided_at: null });
+  const after = structuredClone(before);
+  after.entries[0].amount_minor = 15000;
+  assert.match(describeChange(before, after).note, /Corrected Fare 150\.00 AED/);
+  assert.match(describeChange(before, after).note, /120\.00 AED to 150\.00 AED/);
+});
