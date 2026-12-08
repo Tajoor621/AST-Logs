@@ -12,6 +12,7 @@ AST-Logs is a zero-cost, client-side accounting and taxi fleet workbook designed
 - **Backups:** encrypted `.astlogs` export and passphrase-protected restore; restore creates a local pre-restore snapshot first.
 - **Data check:** on unlock and before every save, the books are checked automatically. Amounts, dates, client links, taxi shares, and the statement-to-balance reconciliation must agree. Errors are refused and the rejected edit is discarded, so the open books stay on the last good copy. Voiding still saves, so a bad row can be removed. Warnings, such as a credit balance, an impossible date, or a future date, are shown and still saved.
 - **Digital signature:** the vault keeps an ECDSA P-256 key. Statement and receipt files, A4 or Excel, are signed with it. Settings can verify a file and will accept it only when the signature matches this vault. The AST-Logs logo stays on the file.
+- **Audit chain:** every successful save adds one signed block linked to the block before it. The block stores a hash of the books and a signature from the vault key. Editing an amount, a note, or an older block makes the chain fail the next check. The log stays inside the encrypted vault and is not published to a public network. Settings can download the public log or copy the chain tip.
 - **Offline install:** web app manifest, icon, and service-worker cache for the static app shell.
 - **Responsive UI:** works on mobile and desktop, with system light/dark appearance.
 
@@ -32,7 +33,7 @@ npm test
 npm run check
 ```
 
-The test suite covers ledger calculations, automatic data checks, digital signatures, vault encryption/recovery/backup integrity, taxi commission, and branded A4 paper plus Excel exports. The AST-Logs logo is integrated in the app shell and on every statement and receipt file.
+The test suite covers ledger calculations, automatic data checks, digital signatures, the signed audit chain, vault encryption/recovery/backup integrity, taxi commission, and branded A4 paper plus Excel exports. The AST-Logs logo is integrated in the app shell and on every statement and receipt file.
 
 ## Data and security notes
 

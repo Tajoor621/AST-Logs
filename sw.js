@@ -1,11 +1,13 @@
 // AST-Logs logo is integrated here: the offline shell caches logo.png, logo.jpg, maskable icons, and the lockup.
-const CACHE = 'ast-logs-static-v8';
+const CACHE = 'ast-logs-static-v9';
 const STATIC = [
   './',
   './index.html',
   './taxi.mjs',
   './src/domain/ledger.mjs',
   './src/domain/validate.mjs',
+  './src/domain/sha256.mjs',
+  './src/domain/audit.mjs',
   './src/security/sign.mjs',
   './src/export/documents.mjs',
   './manifest.webmanifest',

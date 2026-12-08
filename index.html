@@ -69,6 +69,7 @@ import { taxiCommissionMinor, createTaxiRevenueEntry, validateTaxiAssignment } f
 import { a4Document, excelWorkbook, cashbookMarkup, cashbookFrom } from './src/export/documents.mjs';
 import { balanceOn, statement as checkedStatement } from './src/domain/ledger.mjs';
 import { validateBooks } from './src/domain/validate.mjs';
+import { appendAudit, verifyAudit, describeChange, auditExport } from './src/domain/audit.mjs';
 import { createSigningKey, signPayload, verifyBlock, statementPayload, receiptsPayload, sealJson, readSignedBytes } from './src/security/sign.mjs';
 // AST-Logs logo is integrated in this module: header, letterhead, A4 paper, and Excel sheets.
 // ===== Helpers =====
@@ -233,13 +234,27 @@ async function openJSON(sealed) {
   return JSON.parse(dec.decode(await subtle.decrypt({ name: 'AES-GCM', iv: sealed.iv }, k, sealed.ct)));
 }
 const save = async ({ repair = false } = {}) => {
+  const before = booksSnap ? JSON.parse(JSON.stringify(booksSnap)) : null;
   try {
-    refreshAudit();
-    if (!repair && !audit.ok) throw new Error(audit.errors[0]?.message || 'Data check failed.');
+    await refreshAudit({ allowTipDrift: true });
+    const chainErrors = (audit.errors || []).filter((error) => String(error.code || '').startsWith('chain'));
+    const otherErrors = (audit.errors || []).filter((error) => !String(error.code || '').startsWith('chain'));
+    if (chainErrors.length) throw new Error(chainErrors[0].message);
+    if (!repair && otherErrors.length) throw new Error(otherErrors[0].message);
+    if (!(S.signing?.privateJwk?.d && S.signing?.publicJwk?.x && S.signing?.fingerprint)) S.signing = await createSigningKey();
+    const change = saveNote || describeChange(before, S);
+    saveNote = null;
+    S.audit = await appendAudit(S, { at: new Date().toISOString(), action: change.action, note: change.note });
+    await refreshAudit();
+    const chainAfter = (audit.errors || []).filter((error) => String(error.code || '').startsWith('chain'));
+    const otherAfter = (audit.errors || []).filter((error) => !String(error.code || '').startsWith('chain'));
+    if (chainAfter.length) throw new Error(chainAfter[0].message);
+    if (!repair && otherAfter.length) throw new Error(otherAfter[0].message);
     await kvSet('data', await sealJSON(S));
-    if (S) booksSnap = JSON.parse(JSON.stringify(S));
+    booksSnap = JSON.parse(JSON.stringify(S));
   } catch (err) {
-    restoreUndo();
+    saveNote = null;
+    await restoreUndo();
     throw err;
   }
 };
@@ -249,13 +264,13 @@ let record = null, dek = null, S = null, pending = null, view = 'dashboard', fla
 let draftType = 'fare', ledgerFilter = 'all', repFrom = null, repTo = null, repClient = null, lastSt = null, idle = 0, hiddenAt = 0, taxiEdit = null, clientEdit = null;
 let logoBytes = null, logoHref = '';
 let audit = { ok: true, errors: [], warnings: [] };
-let booksSnap = null, fileSeal = null, verifyText = '', verifyOk = false, busy = false;
+let booksSnap = null, saveNote = null, fileSeal = null, verifyText = '', verifyOk = false, busy = false;
 function armUndo() { if (S) booksSnap = JSON.parse(JSON.stringify(S)); }
-function restoreUndo() {
+async function restoreUndo() {
   if (!booksSnap) return;
   S = booksSnap;
   booksSnap = null;
-  try { refreshAudit(); } catch { audit = { ok: false, errors: [{ level: 'error', code: 'audit', message: 'Data check could not finish.' }], warnings: [] }; }
+  try { await refreshAudit(); } catch { audit = { ok: false, errors: [{ level: 'error', code: 'audit', message: 'Data check could not finish.' }], warnings: [] }; }
 }
 function crossCheckBooks() {
   const drift = [];
@@ -271,13 +286,20 @@ function crossCheckBooks() {
   }
   return drift;
 }
-function refreshAudit() {
+async function refreshAudit({ allowTipDrift = false } = {}) {
   const report = validateBooks(S, { today: localDate() });
   const drift = crossCheckBooks();
-  audit = { ok: report.ok && drift.length === 0, errors: [...report.errors, ...drift], warnings: report.warnings };
+  let chain = { ok: true, errors: [], warnings: [] };
+  try { chain = await verifyAudit(S, { allowTipDrift }); }
+  catch (err) { chain = { ok: false, errors: [{ level: 'error', code: 'chain', message: err.message || 'Audit chain check failed.' }], warnings: [] }; }
+  audit = {
+    ok: report.ok && drift.length === 0 && chain.ok,
+    errors: [...report.errors, ...drift, ...chain.errors],
+    warnings: [...report.warnings, ...chain.warnings],
+  };
 }
 function auditBanner() {
-  const items = [...(audit.errors || []), ...(audit.warnings || [])];
+  const items = [...(audit.errors || []), ...(audit.warnings || [])].filter((item) => item.code !== 'chain-new');
   if (!items.length) return '';
   return `<div class="card"><h2>Data check</h2><ul>${items.slice(0, 6).map((i) => `<li class="${i.level === 'error' ? 'err' : ''}">${esc(i.message)}</li>`).join('')}</ul></div>`;
 }
@@ -457,8 +479,6 @@ function saveBytes(name, type, data) {
 }
 async function ensureSigningKey() {
   if (S.signing?.privateJwk?.d && S.signing?.publicJwk?.x && S.signing?.fingerprint) return;
-  const key = await createSigningKey();
-  S.signing = key;
   await save();
 }
 function statementSealPayload() {
@@ -525,8 +545,9 @@ async function openApp() {
   if (!sealed) throw new Error('The encrypted books are missing on this device.');
   S = await openJSON(sealed);
   S.vehicles ||= []; S.drivers ||= []; S.clients ||= []; S.entries ||= [];
+  if (!Array.isArray(S.audit)) S.audit = [];
   if (!TABS.some(([v]) => v === view) && view !== 'entry') view = 'dashboard';
-  refreshAudit(); flash = null; bump(); render();
+  await refreshAudit(); flash = null; bump(); render();
 }
 
 // ===== Views =====
@@ -698,9 +719,14 @@ function settingsView() {
   ${newCodeText ? `<p class="big" style="word-break:break-all">${esc(newCodeText)}</p><p class="muted">The previous code no longer works. Store this one now.</p>` : ''}</div>
   <div class="card"><h2>Data check</h2><p class="muted">Runs on unlock and before every save. A failed check is not written into the encrypted books. A rejected edit is discarded, so the open books stay on the last good copy. Voiding still saves, so a bad row can be removed.</p>${auditList()}<button type="button" data-act="audit">Run data check</button></div>
   <div class="card"><h2>Digital signature</h2><p class="muted">Statement and receipt files are signed with this vault's key. Verification checks the file against this device. The AST-Logs logo stays on the file.</p>
-  <p>Fingerprint <b>${esc(S.signing?.fingerprint || 'Created on the first export')}</b></p>
+  <p>Fingerprint <b>${esc(S.signing?.fingerprint || 'Created on the first save')}</b></p>
   <form data-form="verify"><input type="file" name="file" accept=".html,.xlsx,text/html,application/vnd.openxmlformats-officedocument.spreadsheetml.sheet" required style="margin-top:8px"><button class="p">Verify file</button></form>
   ${verifyText ? `<p class="${verifyOk ? 'ok' : 'err'}">${esc(verifyText)}</p>` : ''}</div>
+  <div class="card"><h2>Audit chain</h2><p class="muted">Each save adds a signed block linked to the block before it. An edited history no longer verifies. The chain stays in this vault and is not sent to a public network. The AST-Logs logo stays on the statement files.</p>
+  <p>Blocks <b>${(S.audit || []).length}</b> · tip <b>${esc((S.audit || []).length ? S.audit[S.audit.length - 1].hash.slice(0, 16) : '—')}</b></p>
+  ${(S.audit || []).length ? `<ul>${S.audit.slice(-8).reverse().map((r) => `<li><b>${esc(r.action)}</b> · ${esc(r.note)}<br><span class="muted">${esc(String(r.at || '').slice(0, 19).replace('T', ' '))} · ${esc(String(r.hash || '').slice(0, 12))}</span></li>`).join('')}</ul>` : '<p class="muted">The chain starts with the next save.</p>'}
+  <button type="button" data-act="audit-export">Download audit log</button>
+  <button type="button" data-act="audit-tip">Copy chain tip</button></div>
   <div class="card"><button class="d" data-act="lock">Lock now</button></div>`;
 }
 
@@ -739,7 +765,7 @@ const acts = {
   },
   thismonth: () => { const t = localDate(); repFrom = `${t.slice(0, 8)}01`; repTo = t; flash = null; render(); },
   alldates: () => { repFrom = null; repTo = null; flash = null; render(); },
-  audit: () => { refreshAudit(); if (audit.ok) ok('Data check passed.'); else fail(audit.errors[0].message); },
+  audit: async () => { await refreshAudit(); if (audit.ok) ok('Data check passed.'); else fail(audit.errors[0].message); },
   paper: async (b) => {
     const file = await brandedFile(b.dataset.doc, 'a4');
     showPaper(file.data, file.name);
@@ -777,6 +803,8 @@ const acts = {
   'driver-toggle': async (b) => { const d=S.drivers.find(x=>x.id===b.dataset.id); if(d) { d.active=!d.active; await save(); ok(d.active?'Driver activated':'Driver deactivated'); } },
   'driver-delete': async (b) => { const d=S.drivers.find(x=>x.id===b.dataset.id); if(!d) return; if(S.entries.some(e=>e.driver_id===d.id)) throw new Error('Driver has linked taxi records; deactivate instead.'); if(confirm('Remove this driver?')) { S.drivers=S.drivers.filter(x=>x.id!==d.id); S.vehicles.forEach(v=>{if(v.driver_id===d.id)v.driver_id='';}); await save(); ok('Driver removed'); } },
   'taxi-csv': () => { const rows=[['Date','Vehicle','Driver','Gross','Driver share','Fleet share','Trip count','Distance km','Notes'],...S.entries.filter(e=>e.type==='fare'&&e.taxi_trip&&!e.voided_at).map(e=>[e.business_date,S.vehicles.find(v=>v.id===e.vehicle_id)?.plate||'',S.drivers.find(d=>d.id===e.driver_id)?.name||'',(e.amount_minor/100).toFixed(2),(e.driver_share_minor/100).toFixed(2),((e.amount_minor-(e.driver_share_minor||0))/100).toFixed(2),e.trip_count||1,e.distance_km||'',e.description||''])]; const csv=rows.map(r=>r.map(v=>`"${String(v).replace(/"/g,'""')}"`).join(',')).join('\r\n'); const url=URL.createObjectURL(new Blob(['\ufeff'+csv],{type:'text/csv'})); Object.assign(document.createElement('a'),{href:url,download:`ast-logs-taxi-${localDate()}.csv`}).click(); setTimeout(()=>URL.revokeObjectURL(url),2000); },
+  'audit-export': () => { saveBytes(`ast-logs-audit-${localDate()}.json`, 'application/json', JSON.stringify(auditExport(S), null, 2)); ok('Audit log downloaded.'); },
+  'audit-tip': async () => { const tip = (S.audit || []).length ? S.audit[S.audit.length - 1].hash : ''; if (!tip) throw new Error('The audit chain has not started.'); if (navigator.clipboard?.writeText) { await navigator.clipboard.writeText(tip); ok('Chain tip copied.'); } else ok(tip); },
   lock: () => lock(),
 };
 
@@ -848,7 +876,8 @@ async function onRestore(d) {
   const report = validateBooks(restored, { today: localDate() });
   if (!report.ok) throw new Error(report.errors[0].message);
   await kvSet('pre-restore', await sealJSON(S));
-  S = { ...obj, vehicles: obj.vehicles || [], drivers: obj.drivers || [], lockMinutes: obj.lockMinutes || 10, seq: obj.seq || 0 };
+  saveNote = { action: 'restore', note: 'Backup restored' };
+  S = { ...obj, vehicles: obj.vehicles || [], drivers: obj.drivers || [], lockMinutes: obj.lockMinutes || 10, seq: obj.seq || 0, audit: obj.audit || [] };
   await save();
   ok('Backup restored. Previous data is kept as a local pre-restore copy.');
 }
@@ -895,7 +924,7 @@ document.addEventListener('click', async (e) => {
   busy = true;
   armUndo();
   try { await acts[b.dataset.act](b); }
-  catch (err) { restoreUndo(); fail(err.message || 'Something went wrong.'); }
+  catch (err) { await restoreUndo(); fail(err.message || 'Something went wrong.'); }
   finally { busy = false; booksSnap = null; }
 });
 document.addEventListener('change', async (e) => {
@@ -920,7 +949,7 @@ document.addEventListener('change', async (e) => {
     }
     if (a === 'clientpick') { repClient = t.value; render(); }
     if (a === 'lockmin') { S.lockMinutes = Number(t.value); await save(); ok('Auto-lock updated'); }
-  } catch (err) { restoreUndo(); fail(err.message || 'Something went wrong.'); }
+  } catch (err) { await restoreUndo(); fail(err.message || 'Something went wrong.'); }
   finally { busy = false; booksSnap = null; }
 });
 document.addEventListener('submit', async (e) => {
@@ -950,7 +979,7 @@ document.addEventListener('submit', async (e) => {
     else if (kind === 'restore') await onRestore(d);
     else if (kind === 'rotate') await onRotate(d);
     if (kind === 'entry' || kind === 'client' || kind === 'vehicle' || kind === 'driver' || kind === 'taxi' || kind === 'taxi-expense' || kind === 'assign' || kind === 'taxi-edit-vehicle' || kind === 'taxi-edit-driver' || kind === 'client-edit' || kind === 'backup' || kind === 'restore' || kind === 'rotate' || kind === 'verify') f.reset?.();
-  } catch (err) { restoreUndo(); fail(err.message || 'Something went wrong.'); }
+  } catch (err) { await restoreUndo(); fail(err.message || 'Something went wrong.'); }
   finally { busy = false; booksSnap = null; }
 });
 $('#lockBtn').onclick = lock;

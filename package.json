@@ -1,10 +1,10 @@
 {
   "name": "ast-logs",
   "private": true,
-  "version": "1.3.0",
+  "version": "1.4.0",
   "description": "Offline-first encrypted accounting ledger with taxi fleet module. AST-Logs logo is integrated in the shell and on every A4 paper and Excel file.",
   "scripts": {
     "test": "node --test test/*.test.mjs",
-    "check": "node --check taxi.mjs && node --check src/domain/ledger.mjs && node --check src/domain/validate.mjs && node --check src/security/sign.mjs && node --check src/security/vault.mjs && node --check src/export/documents.mjs && node --check sw.js && node scripts/check-inline.mjs"
+    "check": "node --check taxi.mjs && node --check src/domain/ledger.mjs && node --check src/domain/validate.mjs && node --check src/domain/sha256.mjs && node --check src/domain/audit.mjs && node --check src/security/sign.mjs && node --check src/security/vault.mjs && node --check src/export/documents.mjs && node --check sw.js && node scripts/check-inline.mjs"
   }
 }
