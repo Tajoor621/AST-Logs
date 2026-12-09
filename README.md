@@ -13,7 +13,7 @@ AST-Logs is a zero-cost, client-side accounting and taxi fleet workbook designed
 - **Data check:** on unlock and before every save, the books are checked automatically. Amounts, dates, client links, taxi shares, and the statement-to-balance reconciliation must agree. Errors are refused and the rejected edit is discarded, so the open books stay on the last good copy. Voiding still saves, so a bad row can be removed. Warnings, such as a credit balance, an impossible date, or a future date, are shown and still saved.
 - **Digital signature:** the vault keeps an ECDSA P-256 key. Statement and receipt files, A4 or Excel, are signed with it. Settings can verify a file and will accept it only when the signature matches this vault. The AST-Logs logo stays on the file.
 - **Audit chain:** every successful save adds one signed block linked to the block before it. The block stores a hash of the books and a signature from the vault key. Editing an amount, a note, or an older block makes the chain fail the next check. The log stays inside the encrypted vault and is not published to a public network. Settings can download the public log or copy the chain tip.
-- **Offline install:** web app manifest, icon, and service-worker cache for the static app shell.
+- **Offline install:** web app manifest, icon, and service-worker cache for the static app shell. The worker revalidates with the network, stores only a complete response, and uses the last good copy when the network is slow or down. A failed script is not replaced with the HTML page.
 - **Responsive UI:** works on mobile and desktop, with system light/dark appearance.
 
 ## Taxi commission example

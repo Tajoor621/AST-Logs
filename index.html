@@ -1100,7 +1100,7 @@ const qView = new URLSearchParams(location.search).get('view');
 if (qView && (TABS.some(([v]) => v === qView) || qView === 'entry')) view = qView;
 ensureLogo();
 render();
-if ('serviceWorker' in navigator && location.protocol.startsWith('http')) navigator.serviceWorker.register('./sw.js').catch(() => {});
+if ('serviceWorker' in navigator && location.protocol.startsWith('http')) navigator.serviceWorker.register('./sw.js', { scope: './', updateViaCache: 'none' }).catch(() => {});
 </script>
 </body>
 </html>
